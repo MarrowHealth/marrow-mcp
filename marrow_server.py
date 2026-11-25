@@ -3140,6 +3140,27 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                     return self._json(200, mirror.inbox_items())
             return self._json(404, {"error": "not found"})
 
+        def _decoded(self, raw):
+            """The body as sent, inflated when it came compressed. None
+            when it could not be read, and the refusal is already sent.
+            Only called once the caller has shown its token: nobody
+            without one gets this server to inflate anything.
+
+            The app compresses large bodies for a server that lists
+            "deflate" in its /ping reply. iOS sends raw DEFLATE, zlib and
+            gzip wrappers are read too. Inflated size has the same limit
+            as a plain body."""
+            enc = (self.headers.get("Content-Encoding") or "").lower().strip()
+            if enc in ("deflate", "gzip", "zlib"):
+                out = inflate(raw, MAX_BODY)
+                if out is None:
+                    self._json(400, {"error": "body did not inflate"})
+                return out
+            if enc and enc != "identity":
+                self._json(415, {"error": "unsupported Content-Encoding"})
+                return None
+            return raw
+
         def do_POST(self):
             path = urlparse(self.path).path.rstrip("/")
             # Only a plain Content-Length body is read. A chunked request
@@ -3156,25 +3177,20 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                 return self._json(411 if length <= 0 else 413,
                                   {"error": "bad length"})
             raw = self.rfile.read(length)
-            # The app compresses large bodies for a server that lists
-            # "deflate" in its /ping reply (below). iOS sends raw DEFLATE,
-            # zlib and gzip wrappers are read too. Inflated size has the
-            # same limit as a plain body.
-            enc = (self.headers.get("Content-Encoding") or "").lower().strip()
-            if enc in ("deflate", "gzip", "zlib"):
-                raw = inflate(raw, MAX_BODY)
-                if raw is None:
-                    return self._json(400, {"error": "body did not inflate"})
-            elif enc and enc != "identity":
-                return self._json(415, {"error": "unsupported Content-Encoding"})
 
             if path == "/mcp":
                 if not self._mcp_authed():
                     return self._json(401, {"error": "bad bearer token"})
+                raw = self._decoded(raw)
+                if raw is None:
+                    return
                 return self.mcp(raw)
 
             if not self._app_authed():
                 return self._json(401, {"error": "bad or missing token"})
+            raw = self._decoded(raw)
+            if raw is None:
+                return
             if path == "/ping":
                 # "accepts": the body encodings /ingest reads. The app
                 # only compresses for a server that says so here.
