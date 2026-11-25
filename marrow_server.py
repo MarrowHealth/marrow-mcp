@@ -48,6 +48,7 @@ import sqlite3
 import statistics
 import threading
 import time
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3066,6 +3067,23 @@ def pair_page(pairing):
 </body>""".encode()
 
 
+def inflate(raw, limit):
+    """A compressed request body inflated, or None when it is not valid or
+    is over `limit` inflated (a decompression bomb)."""
+    for wbits in (-15, 47):            # raw DEFLATE (iOS), then zlib/gzip
+        try:
+            d = zlib.decompressobj(wbits)
+            out = d.decompress(raw, limit + 1)
+            if d.unconsumed_tail or len(out) > limit:
+                return None
+            if not d.eof:
+                continue
+            return out
+        except zlib.error:
+            continue
+    return None
+
+
 def make_handler(mirror, app_token, mcp_token, pairing):
     # One sqlite connection serves every thread: a push and a tool call must
     # not interleave their statements.
@@ -3138,6 +3156,17 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                 return self._json(411 if length <= 0 else 413,
                                   {"error": "bad length"})
             raw = self.rfile.read(length)
+            # The app compresses large bodies for a server that lists
+            # "deflate" in its /ping reply (below). iOS sends raw DEFLATE,
+            # zlib and gzip wrappers are read too. Inflated size has the
+            # same limit as a plain body.
+            enc = (self.headers.get("Content-Encoding") or "").lower().strip()
+            if enc in ("deflate", "gzip", "zlib"):
+                raw = inflate(raw, MAX_BODY)
+                if raw is None:
+                    return self._json(400, {"error": "body did not inflate"})
+            elif enc and enc != "identity":
+                return self._json(415, {"error": "unsupported Content-Encoding"})
 
             if path == "/mcp":
                 if not self._mcp_authed():
@@ -3147,7 +3176,11 @@ def make_handler(mirror, app_token, mcp_token, pairing):
             if not self._app_authed():
                 return self._json(401, {"error": "bad or missing token"})
             if path == "/ping":
-                return self._json(200, {"status": "ok", "server": "marrow"})
+                # "accepts": the body encodings /ingest reads. The app
+                # only compresses for a server that says so here.
+                return self._json(200, {"status": "ok", "server": "marrow",
+                                        "version": __version__,
+                                        "accepts": ["deflate", "gzip"]})
             if path == "/ingest":
                 try:
                     payload = json.loads(raw)
