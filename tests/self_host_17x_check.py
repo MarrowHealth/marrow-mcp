@@ -256,12 +256,12 @@ def compressed_push():
 
 
 def release():
-    check("the server says 0.4.2", ms.__version__ == "0.4.2", ms.__version__)
+    check("the server says 0.4.3", ms.__version__ == "0.4.3", ms.__version__)
     reads = [t["name"] for t in ms.ANNOTATED_READ_TOOLS]
-    check("a server no phone has registered for writes lists fourteen reads",
-          len(reads) == 14 and "medications" in reads
-          and all(t["annotations"]["readOnlyHint"] is True for t in ms.ANNOTATED_READ_TOOLS),
-          str(reads))
+    listed = [t["name"] for t in ms.listed_tools(mirror("fresh"), writes=False)]
+    check("a fresh self-hosted server lists thirteen reads, medications not among them",
+          len(listed) == 13 and "medications" not in listed
+          and listed == [n for n in reads if n != "medications"], str(listed))
     src = (Path(ms.__file__)).read_text()
     check("no em dash in the server file", "—" not in src)
 

@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Marrow Health for Claude Code: your Apple Health data, meals and workouts, read and logged by Claude.",
-    "version": "0.4.2"
+    "version": "0.4.3"
   },
   "plugins": [
     {
       "name": "marrow-health",
       "source": "./plugins/marrow-health",
       "description": "Your Apple Health data, meals, workouts and sleep in Claude Code through Marrow Connect, with slash commands for a daily brief, a weekly review, doctor prep and logging by text.",
-      "version": "0.4.2",
+      "version": "0.4.3",
       "author": {
         "name": "Marrow Health LLC",
         "url": "https://marrowhealthapp.com"

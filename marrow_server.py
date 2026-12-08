@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
@@ -210,12 +210,12 @@ DIET_COLUMNS = {
 DIET_MATCH_S = 2.0   # a sample and its diary row: this close in time
 
 # Apple keeps these as fractions (0.97) under a "%" unit, and so do the
-# stored samples (metric_samples gives them as stored). The phone's own day
-# values arrive as percent (97), which is what the app shows. Until 2026-12
-# a day series mixed the two: a day with a phone value said 97 and a day
-# worked out from samples said 0.97, so a baseline over both was nonsense.
-# Every day of a series is percent now. The app's
-# HealthMetrics.percentKeys, held to it by mirror_edits_check.py.
+# stored samples. The phone's own day values arrive as percent (97), which
+# is what the app shows and what the phone's own MCP server answers, for
+# days and for samples. Until 2026-12 a day series here mixed the two (a day
+# with a phone value said 97, a day worked out from samples said 0.97) and
+# metric_samples said 0.97. Every read is percent now, days and samples.
+# The app's HealthMetrics.percentKeys, held to it by mirror_edits_check.py.
 PERCENT_TYPES = frozenset((
     "HKQuantityTypeIdentifierOxygenSaturation",
     "HKQuantityTypeIdentifierWalkingAsymmetryPercentage",
@@ -667,6 +667,9 @@ class Mirror:
             if not isinstance(items, list) or not isinstance(days_map, dict):
                 raise ValueError("medications needs items and days")
             cur = self.conn.cursor()
+            # From here on this server lists the medications tool: the
+            # phone has chosen to send them (listed_tools).
+            self._set_state("medications", time.time())
             cur.execute("DELETE FROM med_items")
             n = 0
             for it in items[:MED_MAX_ITEMS]:
@@ -1536,7 +1539,14 @@ class Mirror:
             "ORDER BY start_date DESC LIMIT ?",
             (apple_type, floor, ceil, before or self.FAR,
              limit + len(left))).fetchall()
-        return [r[:6] for r in rows if r[6] not in left][:limit]
+        rows = [r[:6] for r in rows if r[6] not in left][:limit]
+        if apple_type in PERCENT_TYPES:
+            # Apple hands these over as a fraction (0.97) and that is what
+            # is stored. Every read says percent (97), as the app and the
+            # phone's own MCP server do.
+            rows = [(s, e, v, None if num is None else round(num * 100, 6), *rest)
+                    for s, e, v, num, *rest in rows]
+        return rows
 
     def diet_leftovers(self, apple_type):
         """{uuid: day} of the food samples no read counts (diet_state)."""
@@ -1842,6 +1852,14 @@ class Mirror:
                     {"group": g, "volume": round(v["volume"], 1),
                      "set_credits": round(v["set_credits"], 1)}
                     for g, v in sorted(muscle.items())]}
+
+    def sends_medications(self):
+        """Whether this phone has ever sent its medications. Until an app
+        does (through 1.7.6 none does, they stay on the phone), there is
+        nothing to read and the tool is not listed. The mark outlives an
+        emptied copy, as the device registration does."""
+        return self.conn.execute(
+            "SELECT 1 FROM wb_state WHERE k='medications'").fetchone() is not None
 
     def medications(self, days, floor=None, ceil=None):
         """The medication and supplement list and the doses the person
@@ -2538,6 +2556,18 @@ def annotate(tools):
 
 ANNOTATED_TOOLS = annotate(TOOLS)
 ANNOTATED_READ_TOOLS = annotate(READ_TOOLS)
+
+
+def listed_tools(mirror, writes=True):
+    """tools/list for one mirror, on both servers: the reads, the write
+    tools when asked for, and medications only once the phone has sent
+    some. The phone's own MCP server hides that tool the same way while
+    medications stay on the phone, so no AI reads an empty list as "this
+    person takes nothing"."""
+    tools = ANNOTATED_TOOLS if writes else ANNOTATED_READ_TOOLS
+    if mirror.sends_medications():
+        return tools
+    return [t for t in tools if t["name"] != "medications"]
 
 CAPABILITIES = {"tools": {"listChanged": False},
                 "prompts": {"listChanged": False},
@@ -4179,7 +4209,7 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                     # self-hosted server lists what actually works.
                     with lock:
                         writes = bool(mirror.device().get("write_enabled"))
-                    result = {"tools": ANNOTATED_TOOLS if writes else ANNOTATED_READ_TOOLS}
+                    result = {"tools": listed_tools(mirror, writes)}
                 elif method == "tools/call":
                     if not isinstance(params, dict):
                         raise ValueError("params must be an object")

@@ -433,7 +433,15 @@ check("a day from samples and a day from the phone are both percent",
       oxygen["days"] == {"2026-12-06": 96.0, DAY: 97.5}, oxygen)
 got = [r["value"] for r in tool(m, "metric_samples", metric="blood_oxygen",
                                 **{"from": "2026-12-06", "to": DAY})]
-check("its samples read as stored, as before", got == [0.98, 0.97, 0.96], got)
+check("its samples read as percent too, as the phone's own MCP server gives them",
+      got == [98.0, 97.0, 96.0], got)
+check("and what is stored did not change",
+      m.conn.execute("SELECT num FROM records WHERE uuid='O2'").fetchone()[0] == 0.97)
+push(m, "step_count", "HKQuantityTypeIdentifierStepCount",
+     [sample("ST1", "09:00:00", 1200, unit="count", source="iPhone")])
+got = [r["value"] for r in tool(m, "metric_samples", metric="step_count",
+                                **{"from": DAY, "to": DAY})]
+check("a metric that is no percent reads as before", got == [1200.0], got)
 m.ingest({"schema": 1, "stream": "body_fat_percentage", "hk_type": FAT,
           "tz_offset_seconds": TZ, "native_scale": 0.01, "deleted": [],
           "added": [sample("F1", "07:00:00", 22.4, unit="%", day="2026-12-06"),
