@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
@@ -74,6 +74,7 @@ KEYMAP = {
     "heart_rate":               ("HKQuantityTypeIdentifierHeartRate", 1),
     "resting_heart_rate":       ("HKQuantityTypeIdentifierRestingHeartRate", 1),
     "heart_rate_variability":   ("HKQuantityTypeIdentifierHeartRateVariabilitySDNN", 1),
+    "heart_rate_variability_rmssd": ("HKQuantityTypeIdentifierHeartRateVariabilityRMSSD", 1),
     "respiratory_rate":         ("HKQuantityTypeIdentifierRespiratoryRate", 1),
     "blood_oxygen":             ("HKQuantityTypeIdentifierOxygenSaturation", 0.01),
     "body_mass":                ("HKQuantityTypeIdentifierBodyMass", 1),
@@ -239,7 +240,8 @@ CREATE TABLE IF NOT EXISTS records (
     value          TEXT,
     num            REAL,
     day            TEXT,
-    seen           REAL
+    seen           REAL,
+    entry_id       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_records_type_day ON records (type, day);
 CREATE INDEX IF NOT EXISTS idx_records_day ON records (day);
@@ -289,6 +291,25 @@ CREATE TABLE IF NOT EXISTS diary (
     extra     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_diary_day ON diary (day);
+CREATE TABLE IF NOT EXISTS med_items (
+    item_id    TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    dose       TEXT,
+    kind       TEXT,
+    usual_time TEXT,
+    archived   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS med_doses (
+    dose_id  TEXT PRIMARY KEY,
+    item_id  TEXT,
+    name     TEXT NOT NULL,
+    dose     TEXT,
+    kind     TEXT,
+    day      TEXT NOT NULL,
+    time     TEXT,
+    taken_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_med_doses_day ON med_doses (day);
 CREATE TABLE IF NOT EXISTS daily_verified (
     type  TEXT NOT NULL,
     day   TEXT NOT NULL,
@@ -337,10 +358,22 @@ CREATE TABLE IF NOT EXISTS wb_state (
 WRITE_KINDS = ("meal", "water", "weight", "undo", "edit", "delete", "workout",
                "strength", "sleep", "symptom", "mood", "targets")
 # Not inbox kinds: abilities a newer app adds to an existing kind.
-WRITE_CAPS = ("bodyfat", "setkind")
-# What the phone cannot take back once applied (no id comes back from the
-# app's own water and weight writers).
-NO_UNDO_KINDS = ("water", "weight", "undo")
+# "sampleids" (1.7.1): water, weight and body fat an AI logs get entry ids,
+# so they can be undone, edited and deleted like diary rows.
+WRITE_CAPS = ("bodyfat", "setkind", "sampleids")
+# What can never be taken back once applied.
+NO_UNDO_KINDS = ("undo",)
+# Kinds whose rows are Apple Health samples. Undo works for them once the
+# phone reports entry ids (a phone before 1.7.1 reports none).
+SAMPLE_KINDS = ("water", "weight")
+# The Apple types an AI-written sample row can have, as edit_entry and
+# delete_entry name them.
+SAMPLE_TYPES = {"HKQuantityTypeIdentifierBodyMass": "weight",
+                "HKQuantityTypeIdentifierDietaryWater": "water",
+                "HKQuantityTypeIdentifierBodyFatPercentage": "bodyfat"}
+# A row an inbox item made: <inbox id>-<n>. Diary rows of a meal, and since
+# 1.7.1 the samples of a water or weight entry (weight 0, its body fat 1).
+ENTRY_ID_RE = re.compile(r"^(wb_[0-9a-z]{4,40})-(\d{1,2})$")
 WRITE_TOOL_NAMES = frozenset((
     "log_meal", "log_water", "log_weight", "undo_entry", "edit_entry",
     "delete_entry", "log_workout", "log_strength", "log_sleep",
@@ -394,11 +427,24 @@ WB_EXPIRE_S = 7 * 86400    # a queued entry the phone never fetched
 WB_UNMIRRORED_S = 86400    # applied, the day's diary push never came: stop showing it
 WB_PUSH_SLACK_S = 5        # a diary push this soon after the ack may predate the apply
 WB_INBOX_PAGE = 50
+WB_MAX_IDS = 20            # ids in one delete_entry or undo_entry call
+WB_SAMPLE_GRACE_S = 600    # applied, the sample's push not here yet: still known
 WB_DISABLED = ("Adding entries is turned off. In Marrow, open Export, "
                "Connect your AI, and turn on Allow AI write. "
                "Needs Marrow 1.3.4 or later.")
 WB_UPDATE = ("The version of Marrow on the phone cannot do that yet. Update "
              "Marrow, open it once, and try again.")
+WB_QUEUE_FULL = ("Too many entries are waiting for the phone. Open Marrow so "
+                 "it can catch up, then try again.")
+WB_HOURLY = "Too many entries in the last hour. Try again later."
+WB_NO_ENTRY = ("No entry with that id. nutrition_log lists every food entry "
+               "with its id. metric_samples lists the weight and water you "
+               "logged with theirs.")
+WB_TOO_OLD = (f"That entry is more than {WB_DAYS_BACK} days old. Change it in "
+              "the app.")
+WB_APP_ONLY = ("That entry is already in Marrow and Apple Health. Water and "
+               "weight entries logged before Marrow 1.7.1 can only be removed "
+               "in the app.")
 PUSH_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,200}$")
 NUTRIENT_KEY_RE = re.compile(r"^dietary_[a-z0-9_]{1,48}$")
 
@@ -431,6 +477,26 @@ def _same_amount(a, b):
     return abs(a - b) <= 0.005 + 0.001 * max(abs(a), abs(b))
 
 
+# The day values a direct source sends (the app's DirectSources.dailyKeys),
+# by key prefix, with the name that answers "where is this from".
+SOURCE_BRANDS = {"intervals_": "Intervals.icu", "concept2_": "Concept2",
+                 "polar_": "Polar", "wahoo_": "Wahoo", "garmin_": "Garmin"}
+SOURCE_KEY_RE = re.compile(r"^(intervals|concept2|polar|wahoo|garmin)_[a-z0-9_]{1,48}$")
+# Garmin's terms: an answer that uses its data ends with this sentence (the
+# app's GarminData.aiLine, the same words on the phone's own MCP server).
+GARMIN_AI_LINE = "Insights derived in part from Garmin device-sourced data."
+GARMIN_NOTE = ("End any answer that uses this data with this sentence: "
+               + GARMIN_AI_LINE)
+
+
+def is_source_key(key):
+    return bool(SOURCE_KEY_RE.match(str(key)))
+
+
+def source_brand(key):
+    return next((b for p, b in SOURCE_BRANDS.items() if str(key).startswith(p)), None)
+
+
 def load_token(path):
     if path.exists():
         return path.read_text().strip()
@@ -459,6 +525,22 @@ def local_strings(iso_utc, offset_s):
     return dt.strftime("%Y-%m-%d %H:%M:%S %z"), dt.strftime("%Y-%m-%d")
 
 
+# What the app's medication list calls its items (1.7.2).
+MED_KINDS = ("medication", "supplement", "vitamin")
+MED_MAX_ITEMS = 500
+MED_MAX_DOSES_PER_DAY = 200
+MED_NAME, MED_DOSE = 80, 40
+
+
+def _med_text(value, cap):
+    return " ".join(str(value or "").split())[:cap]
+
+
+def _med_kind(value):
+    kind = str(value or "").lower()
+    return kind if kind in MED_KINDS else "medication"
+
+
 # A set's kind, as the app stores it (1.5): warm-ups are listed but never
 # progress, volume or muscle credit, the same rule the phone applies.
 SET_KINDS = ("work", "warmup", "failure", "drop")
@@ -474,9 +556,14 @@ class Mirror:
         self._add_columns("strength_sets", {"kind": "TEXT", "rir": "REAL",
                                             "program_id": "TEXT",
                                             "program_day": "INTEGER"})
+        # 1.7.1: the entry id of a sample an AI logged (water, weight).
+        self._add_columns("records", {"entry_id": "TEXT"})
         # When a sample first arrived here (2026-12). Empty on rows from
         # before, which read as having arrived long ago.
         self._add_columns("records", {"seen": "REAL"})
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_records_entry "
+                          "ON records (entry_id) WHERE entry_id IS NOT NULL")
+        self.conn.commit()
         self.staging = data_dir / "staging"
         self.staging.mkdir(exist_ok=True)
 
@@ -519,7 +606,8 @@ class Mirror:
             offset = 0
         added = payload.get("added") or []
         deleted = payload.get("deleted") or []
-        if stream not in ("strength_session", "diary_day", "daily_series") and (
+        if stream not in ("strength_session", "diary_day", "daily_series",
+                          "medications") and (
                 not isinstance(added, list) or not isinstance(deleted, list)
                 or not all(isinstance(x, dict) for x in added)):
             raise ValueError("added/deleted must be lists (of objects)")
@@ -568,6 +656,70 @@ class Mirror:
             self.conn.commit()
             return {"ok": True, "stream": stream, "added": n, "deleted": 0,
                     "ignored": max(len(entries) - n, 0)}
+
+        # The medication and supplement log (app 1.7.2): the whole list and
+        # some days of doses, each day whole. The list replaces the list and
+        # a named day replaces that day, so an item deleted or a tick undone
+        # on the phone leaves nothing here. Days not named are kept.
+        if stream == "medications":
+            items = payload.get("items")
+            days_map = payload.get("days") or {}
+            if not isinstance(items, list) or not isinstance(days_map, dict):
+                raise ValueError("medications needs items and days")
+            cur = self.conn.cursor()
+            cur.execute("DELETE FROM med_items")
+            n = 0
+            for it in items[:MED_MAX_ITEMS]:
+                if not isinstance(it, dict):
+                    continue
+                iid, name = str(it.get("id") or ""), _med_text(it.get("name"), MED_NAME)
+                if not iid or not name:
+                    continue
+                usual = str(it.get("usual_time") or "")
+                cur.execute(
+                    "INSERT OR REPLACE INTO med_items(item_id,name,dose,kind,"
+                    "usual_time,archived) VALUES(?,?,?,?,?,?)",
+                    (iid, name, _med_text(it.get("dose"), MED_DOSE),
+                     _med_kind(it.get("kind")),
+                     usual if re.fullmatch(r"\d\d:\d\d", usual) else None,
+                     1 if it.get("archived") is True else 0))
+                n += 1
+            n_days = ignored = 0
+            for day, doses in days_map.items():
+                day = str(day)
+                if not DAY_RE.match(day) or not isinstance(doses, list):
+                    ignored += 1
+                    continue
+                cur.execute("DELETE FROM med_doses WHERE day=?", (day,))
+                n_days += 1
+                for d in doses[:MED_MAX_DOSES_PER_DAY]:
+                    if not isinstance(d, dict):
+                        continue
+                    did, name = str(d.get("id") or ""), _med_text(d.get("name"), MED_NAME)
+                    at = d.get("taken_at")
+                    if (not did or not name or isinstance(at, bool)
+                            or not isinstance(at, (int, float)) or at != at):
+                        ignored += 1
+                        continue
+                    try:
+                        clock = datetime.fromtimestamp(
+                            at, timezone(timedelta(seconds=offset))).strftime("%H:%M")
+                    except (OverflowError, OSError, ValueError):
+                        ignored += 1
+                        continue
+                    cur.execute(
+                        "INSERT OR REPLACE INTO med_doses(dose_id,item_id,name,dose,"
+                        "kind,day,time,taken_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (did, str(d.get("item_id") or ""), name,
+                         _med_text(d.get("dose"), MED_DOSE), _med_kind(d.get("kind")),
+                         day, clock, float(at)))
+                    n += 1
+            cur.execute("INSERT INTO ingest_log VALUES(?,?,?,?,?)",
+                        (datetime.now().isoformat(timespec="seconds"),
+                         payload.get("seq"), stream, n, 0))
+            self.conn.commit()
+            return {"ok": True, "stream": stream, "added": n, "deleted": 0,
+                    "days": n_days, "ignored": ignored}
 
         # The phone's own verified day values (its DailyMath: per-source
         # dedup, the night rule, the plausibility filter), one payload per
@@ -686,6 +838,10 @@ class Mirror:
             device = str(s.get("device") or "")
             unit = str(s.get("unit") or "")
             value = s.get("value")
+            # 1.7.1: a sample an AI logged carries its entry id.
+            entry = s.get("entry")
+            if not (isinstance(entry, str) and ENTRY_ID_RE.match(entry)):
+                entry = None
 
             if stream == "workout":
                 cur.execute("""
@@ -747,15 +903,18 @@ class Mirror:
                 n_ignored += 1   # unknown, kept in staging. Never 4xx
                 continue
 
+            if row_type not in SAMPLE_TYPES:
+                entry = None
             cur.execute("""
                 INSERT INTO records(uuid,type,source_name,device,unit,
-                    start_date,end_date,value,num,day,seen)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    start_date,end_date,value,num,day,entry_id,seen)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(uuid) DO UPDATE SET num=excluded.num,
                     value=excluded.value, start_date=excluded.start_date,
-                    end_date=excluded.end_date, day=excluded.day
+                    end_date=excluded.end_date, day=excluded.day,
+                    entry_id=COALESCE(excluded.entry_id, records.entry_id)
                 """, (uuid, row_type, source, device, unit,
-                      start_s, end_s, text_value, num, day, arrived))
+                      start_s, end_s, text_value, num, day, entry, arrived))
             n_add += 1
 
         touched = set()
@@ -887,8 +1046,11 @@ class Mirror:
         else:
             idem = "h:" + hashlib.sha256(f"{kind}|{body}".encode()).hexdigest()
             row = self.conn.execute(
+                # Cancelled or undone: it was taken back, so the same call
+                # again is a new request, not a repeat.
                 "SELECT id, state FROM inbox WHERE idem=? AND created>? "
-                "AND state!='cancelled' ORDER BY created DESC LIMIT 1",
+                "AND state NOT IN ('cancelled','undone') "
+                "ORDER BY created DESC LIMIT 1",
                 (idem, now - WB_DEDUP_S)).fetchone()
         if row:
             self.conn.commit()
@@ -897,8 +1059,7 @@ class Mirror:
             "SELECT COUNT(*) FROM inbox WHERE state='queued'").fetchone()[0]
         if waiting >= WB_MAX_QUEUED:
             self.conn.commit()
-            raise ValueError("Too many entries are waiting for the phone. "
-                             "Open Marrow so it can catch up, then try again.")
+            raise ValueError(WB_QUEUE_FULL)
         wid = "wb_" + secrets.token_hex(8)
         self.conn.execute(
             "INSERT INTO inbox(id, kind, payload, client, created, state, idem) "
@@ -960,7 +1121,8 @@ class Mirror:
                 self.conn.execute(
                     "UPDATE inbox SET state='undone', done_at=? "
                     "WHERE id=? AND state='applied'", (now, target))
-            if ok and state == "cancelled" and kind not in NO_UNDO_KINDS:
+            if (ok and state == "cancelled" and kind not in NO_UNDO_KINDS
+                    and (kind not in SAMPLE_KINDS or ids)):
                 # Cancelled after the phone had already fetched it: the
                 # entry exists on the phone, so the cancel becomes an undo.
                 self.conn.execute(
@@ -973,16 +1135,25 @@ class Mirror:
         self.conn.commit()
         return {"acked": n}
 
-    def undo_write(self, wid, client):
+    def undo_write(self, wid, client, strict=True):
+        """Take one earlier item back. A refusal raises (the single-id
+        call) or, with strict off, comes back as {"status", "error"} so a
+        list of ids can report each one."""
+        def refuse(status, text):
+            if strict:
+                raise ValueError(text)
+            return {"status": status, "id": wid, "error": text}
+
+        wid = str(wid or "")
         row = self.conn.execute(
-            "SELECT kind, state, result FROM inbox WHERE id=?",
-            (str(wid or ""),)).fetchone()
+            "SELECT kind, state, result, payload FROM inbox WHERE id=?",
+            (wid,)).fetchone()
         if not row:
-            raise ValueError("No entry with that id. pending_entries lists "
-                             "the recent ones.")
-        kind, state, result = row
+            return refuse("not_found", "No entry with that id. "
+                          "pending_entries lists the recent ones.")
+        kind, state, result, payload = row
         if kind == "undo":
-            raise ValueError("That id is an undo, not an entry.")
+            return refuse("not_allowed", "That id is an undo, not an entry.")
         if state == "queued":
             self.conn.execute(
                 "UPDATE inbox SET state='cancelled', done_at=? WHERE id=?",
@@ -997,16 +1168,31 @@ class Mirror:
                             "nothing to remove."}
         if state != "applied":
             return {"status": state, "id": wid}
-        if kind in NO_UNDO_KINDS:
-            raise ValueError("That entry is already in Marrow and Apple "
-                             "Health. Water and weight entries can only be "
-                             "removed in the app.")
         try:
             ids = json.loads(result or "{}").get("entry_ids") or []
         except ValueError:
             ids = []
-        q = self.queue_write("undo", {"target": wid, "entry_ids": ids},
-                             client, idem_key="undo:" + wid)
+        if kind in SAMPLE_KINDS:
+            # A phone before 1.7.1 reported no ids for water and weight:
+            # nothing names the samples, so nothing can take them back.
+            if not ids:
+                return refuse("not_allowed", WB_APP_ONLY)
+            if "sampleids" not in (self.device().get("kinds") or []):
+                return refuse("not_allowed", WB_UPDATE)
+            try:
+                day = str(json.loads(payload).get("day") or "")
+            except ValueError:
+                day = ""
+            if day and day < self._floor(WB_DAYS_BACK):
+                return refuse("too_old", WB_TOO_OLD)
+        try:
+            q = self.queue_write("undo", {"target": wid, "entry_ids": ids},
+                                 client, idem_key="undo:" + wid)
+        except ValueError as e:
+            if strict:
+                raise
+            return {"status": ("queue_full" if str(e) == WB_QUEUE_FULL
+                               else "not_allowed"), "id": wid, "error": str(e)}
         return {"status": "queued", "id": q["id"], "removes": wid,
                 "new": not q["duplicate"]}
 
@@ -1029,10 +1215,19 @@ class Mirror:
                 e.update(day=p.get("day"), meal=p.get("meal"),
                          items=[i.get("name") for i in items],
                          kcal=round(sum(i.get("kcal") or 0 for i in items), 1))
-            elif kind == "water":
-                e.update(day=p.get("day"), ml=p.get("ml"))
-            elif kind == "weight":
-                e.update(day=p.get("day"), kg=p.get("kg"))
+            elif kind in SAMPLE_KINDS:
+                e["day"] = p.get("day")
+                if kind == "water":
+                    e["ml"] = p.get("ml")
+                else:
+                    e["kg"] = p.get("kg")
+                if state == "applied":
+                    try:
+                        ids = json.loads(result or "{}").get("entry_ids") or []
+                    except ValueError:
+                        ids = []
+                    if ids:
+                        e["entry_ids"] = ids
             elif kind == "undo":
                 e.update(removes=p.get("target"))
             elif kind in ("edit", "delete"):
@@ -1086,6 +1281,41 @@ class Mirror:
         if int(m.group(2)) >= len(p.get("items") or []):
             return None
         return p.get("day")
+
+    def sample_entry(self, entry_id):
+        """A weight, water or body fat row an AI logged, by its entry id:
+        (what, day). From the row the phone pushed, or from the inbox while
+        the entry is still queued or was applied a moment ago and its push
+        has not arrived. None when unknown, or once it is gone."""
+        entry_id = str(entry_id or "")
+        m = ENTRY_ID_RE.match(entry_id)
+        if not m:
+            return None
+        row = self.conn.execute(
+            "SELECT type, day FROM records WHERE entry_id=? "
+            "ORDER BY start_date DESC LIMIT 1", (entry_id,)).fetchone()
+        if row:
+            return (SAMPLE_TYPES[row[0]], row[1]) if row[0] in SAMPLE_TYPES else None
+        row = self.conn.execute(
+            "SELECT kind, payload, state, done_at FROM inbox WHERE id=? "
+            "AND kind IN ('water','weight')", (m.group(1),)).fetchone()
+        if not row:
+            return None
+        kind, payload, state, done_at = row
+        if not (state == "queued" or (
+                state == "applied"
+                and (done_at or 0) > time.time() - WB_SAMPLE_GRACE_S)):
+            return None
+        try:
+            p = json.loads(payload)
+        except ValueError:
+            return None
+        n = int(m.group(2))
+        if n == 0:
+            return kind, p.get("day")
+        if n == 1 and kind == "weight" and p.get("body_fat_percent") is not None:
+            return "bodyfat", p.get("day")
+        return None
 
     def _removed_entries(self):
         """Diary rows an AI asked to remove and the phone has removed, as
@@ -1198,9 +1428,19 @@ class Mirror:
     # ---- reads for MCP ----
 
     def types(self):
-        return self.conn.execute(
+        out = list(self.conn.execute(
             "SELECT type, unit, COUNT(*), MIN(day), MAX(day) FROM records "
-            "GROUP BY type ORDER BY 3 DESC").fetchall()
+            "GROUP BY type ORDER BY 3 DESC").fetchall())
+        # What a direct source brought (Polar, Wahoo, Concept2, Intervals.icu,
+        # Garmin) arrives as day values only, never raw rows. Each is its
+        # own metric beside Apple Health's (polar_steps is not step_count),
+        # so nothing here adds one to the other. The count is days.
+        for t, unit, n, lo, hi in self.conn.execute(
+                "SELECT type, MAX(unit), COUNT(*), MIN(day), MAX(day) "
+                "FROM daily_verified GROUP BY type ORDER BY 3 DESC").fetchall():
+            if is_source_key(t):
+                out.append((t, unit, n, lo, hi))
+        return out
 
     def resolve(self, key):
         # The app's own keys work too (an agent moved from the phone's MCP
@@ -1210,6 +1450,9 @@ class Mirror:
         for (t,) in self.conn.execute("SELECT DISTINCT type FROM records"):
             if t == key or short_key(t) == key:
                 return t
+        if is_source_key(key) and self.conn.execute(
+                "SELECT 1 FROM daily_verified WHERE type=? LIMIT 1", (key,)).fetchone():
+            return key
         return None
 
     # Every read takes a window of phone-local days: `days` back from the
@@ -1288,12 +1531,12 @@ class Mirror:
         floor, ceil = self._floor(days, floor), ceil or self.FAR
         left = self.diet_leftovers(apple_type)
         rows = self.conn.execute(
-            "SELECT start_date, end_date, value, num, source_name, uuid "
+            "SELECT start_date, end_date, value, num, source_name, entry_id, uuid "
             "FROM records WHERE type=? AND day>=? AND day<=? AND start_date<? "
             "ORDER BY start_date DESC LIMIT ?",
             (apple_type, floor, ceil, before or self.FAR,
              limit + len(left))).fetchall()
-        return [r[:5] for r in rows if r[5] not in left][:limit]
+        return [r[:6] for r in rows if r[6] not in left][:limit]
 
     def diet_leftovers(self, apple_type):
         """{uuid: day} of the food samples no read counts (diet_state)."""
@@ -1600,6 +1843,28 @@ class Mirror:
                      "set_credits": round(v["set_credits"], 1)}
                     for g, v in sorted(muscle.items())]}
 
+    def medications(self, days, floor=None, ceil=None):
+        """The medication and supplement list and the doses the person
+        ticked, oldest first, with the same doses by day. A log the person
+        keeps by hand: a day without a dose may be a day they did not log."""
+        floor, ceil = self._floor(days, floor), ceil or self.FAR
+        items = [{"name": name, "dose": dose or "", "kind": kind or "medication",
+                  **({"usual_time": usual} if usual else {}),
+                  "archived": bool(archived)}
+                 for name, dose, kind, usual, archived in self.conn.execute(
+                     "SELECT name, dose, kind, usual_time, archived FROM med_items "
+                     "ORDER BY archived, name COLLATE NOCASE")]
+        doses, daily = [], {}
+        for day, clock, name, dose, kind in self.conn.execute(
+                "SELECT day, time, name, dose, kind FROM med_doses "
+                "WHERE day>=? AND day<=? ORDER BY taken_at, dose_id", (floor, ceil)):
+            doses.append({"date": day, "time": clock or "", "name": name,
+                          "dose": dose or "", "kind": kind or "medication"})
+            daily.setdefault(day, []).append(f"{name} ({dose})" if dose else name)
+        return {"note": "Logged by the user in Marrow. A dose is listed only when "
+                        "they ticked it, so a missing one may simply not be logged.",
+                "items": items, "doses": doses, "daily": daily}
+
     def symptoms_and_mood(self, days, floor=None, ceil=None):
         """Symptoms with Apple's severity words and State of Mind entries
         with their feelings, one entry each, newest last."""
@@ -1724,8 +1989,8 @@ class Mirror:
             if cur and (a - cur[1]).total_seconds() / 3600 <= gap_hours:
                 # Only the part past what the night already covers counts:
                 # a ring and a watch recording the same night added up to
-                # 17 h inside an 8.7 h window (2026-11-29). The Marrow app
-                # counts sleep the same way.
+                # 17 h inside an 8.7 h window (support, 2026-11-29). The
+                # app's DailyMath.sleepSessions has the same rule.
                 fresh = max(0.0, (b - max(a, cur[1])).total_seconds()) / 3600
                 cur[1] = max(cur[1], b)
                 cur[2] += fresh
@@ -1828,7 +2093,10 @@ TOOLS = [
                     "first. Use it when the times of single readings "
                     "matter. For daily totals use metric_daily. When a "
                     "page is full (limit records), pass the last record's "
-                    "start as before to get the next page.",
+                    "start as before to get the next page. A weight "
+                    "(body_mass), water (dietary_water) or body fat record "
+                    "you logged carries an id that edit_entry and "
+                    "delete_entry take.",
      "inputSchema": {"type": "object", "properties": {
          "metric": {"type": "string", "description": "Metric key"},
          **_days("Days back (default 7, max 400)"),
@@ -1846,9 +2114,10 @@ TOOLS = [
                      _days("Days back (default 30, max 400)")}},
     {"name": "nutrition_log",
      "description": "The meal diary: every logged food with full nutrient "
-                    "detail, grouped by day. Entries an AI added that the "
-                    "phone has not applied yet are included and marked "
-                    "pending.",
+                    "detail, grouped by day. Each entry has an id: pass it "
+                    "to edit_entry to correct the entry or to delete_entry "
+                    "to remove it. Entries an AI added that the phone has "
+                    "not applied yet are included and marked pending.",
      "inputSchema": {"type": "object", "properties":
                      _days("Days back (default 7, max 90)")}},
     {"name": "strength_log",
@@ -1874,6 +2143,18 @@ TOOLS = [
      "outputSchema": {"type": "object", "properties": {
          "entries": {"type": "array"}, "symptom_types_seen": _STRINGS,
          "scale": {"type": "object"}}}},
+    {"name": "medications",
+     "description": "The medications, supplements and vitamins the user tracks "
+                    "in Marrow (name, dose as they wrote it, kind, usual time) "
+                    "and each dose they ticked as taken, with a per-day list. "
+                    "A dose appears only when they logged it, so a missing one "
+                    "may simply not be logged. Read it back when asked. Do not "
+                    "give dosing or medical advice from it.",
+     "inputSchema": {"type": "object", "properties":
+                     _days("Days back (default 30, max 400)")},
+     "outputSchema": {"type": "object", "properties": {
+         "items": {"type": "array"}, "doses": {"type": "array"},
+         "daily": {"type": "object"}, "note": {"type": "string"}}}},
     {"name": "sleep_log",
      "description": "Nights of sleep, one per wake day, exactly as the app "
                     "and Apple Health count them: bedtime, wake time, hours "
@@ -1977,6 +2258,8 @@ _WB_WHEN = {
                                        "identical entry again on purpose."},
 }
 _WB_KEY = {"idempotency_key": _WB_WHEN["idempotency_key"]}
+_ENTRY_ID = ("The entry's id: a food's from nutrition_log, or a weight, "
+             "water or body fat entry's from metric_samples")
 
 WRITE_TOOLS = [
     {"name": "log_meal",
@@ -1988,7 +2271,8 @@ WRITE_TOOLS = [
                     "have them, otherwise your best estimate, and tell the "
                     "user which. Check nutrition_log first when they say "
                     "'the same as yesterday'. Returns an id that undo_entry "
-                    "accepts.",
+                    "accepts and the entry_ids of its foods. To correct one "
+                    "food later use edit_entry, to remove it delete_entry.",
      "inputSchema": {"type": "object", "properties": {
          "meal": {"type": "string",
                   "enum": ["breakfast", "lunch", "dinner", "snack"],
@@ -2015,44 +2299,59 @@ WRITE_TOOLS = [
          **_WB_WHEN},
          "required": ["items"]}},
     {"name": "edit_entry",
-     "description": "Change one food diary entry: its portion, its numbers "
-                    "or its meal. Works on any entry in nutrition_log, the "
-                    "user's own or one you added, by its id. Give scale to "
-                    "multiply the whole entry (0.5 = half), or grams to set "
-                    "a new portion (calories and macros follow in "
-                    "proportion unless you also give them), or the numbers "
-                    "to set outright. undo_entry with the returned id puts "
-                    "the entry back as it was.",
+     "description": "Correct one entry by its id, in Marrow and Apple "
+                    "Health. A food entry (id from nutrition_log, the "
+                    "user's own or one you added): give scale to multiply "
+                    "it (0.5 = half), or grams for a new portion (calories "
+                    "and macros follow unless you also give them), or the "
+                    "numbers, or meal. A weight, water or body fat entry "
+                    "you logged (id from metric_samples or from the log "
+                    "call): give kg or lb, ml or oz, or body_fat_percent. "
+                    "Entries of the last 30 days. undo_entry with the "
+                    "returned id puts it back as it was.",
      "inputSchema": {"type": "object", "properties": {
-         "entry_id": {"type": "string",
-                      "description": "The entry's id from nutrition_log"},
+         "entry_id": {"type": "string", "description": _ENTRY_ID},
          "scale": {"type": "number",
-                   "description": "Multiply portion and nutrients by this"},
+                   "description": "Food: multiply portion and nutrients by this"},
          "grams": {"type": "number"}, "kcal": {"type": "number"},
          "protein_g": {"type": "number"}, "carbs_g": {"type": "number"},
          "fat_g": {"type": "number"},
          "meal": {"type": "string",
                   "enum": ["breakfast", "lunch", "dinner", "snack"]},
+         "kg": {"type": "number", "description": "Weight entry: the corrected weight"},
+         "lb": {"type": "number"},
+         "ml": {"type": "number", "description": "Water entry: the corrected amount"},
+         "oz": {"type": "number"},
+         "body_fat_percent": {"type": "number"},
          **_WB_KEY},
          "required": ["entry_id"]}},
     {"name": "delete_entry",
-     "description": "Remove one food diary entry (from Marrow and Apple "
-                    "Health) by its id from nutrition_log, the user's own "
-                    "or one you added. Only when the user asks. undo_entry "
-                    "with the returned id restores it.",
+     "description": "Remove entries from Marrow and Apple Health by id: "
+                    "food entries (ids from nutrition_log, the user's own "
+                    "or ones you added) and weight, water or body fat "
+                    "entries you logged (ids from metric_samples). One "
+                    "entry_id, or entry_ids with up to 20. Each id is "
+                    "reported on its own. Entries of the last 30 days. Only "
+                    "when the user asks. undo_entry with a returned id "
+                    "restores that entry.",
      "inputSchema": {"type": "object", "properties": {
-         "entry_id": {"type": "string",
-                      "description": "The entry's id from nutrition_log"},
-         **_WB_KEY},
-         "required": ["entry_id"]}},
+         "entry_id": {"type": "string", "description": _ENTRY_ID},
+         "entry_ids": {"type": "array", "minItems": 1, "maxItems": WB_MAX_IDS,
+                       "items": {"type": "string"},
+                       "description": "Several ids in one call, in place "
+                                      "of entry_id"},
+         **_WB_KEY}}},
     {"name": "log_water",
      "description": "Add water the user drank (ml or oz) to Marrow and "
-                    "Apple Health.",
+                    "Apple Health. Returns an id that undo_entry accepts. "
+                    "To correct the amount later use edit_entry.",
      "inputSchema": {"type": "object", "properties": {
          "ml": {"type": "number"}, "oz": {"type": "number"}, **_WB_WHEN}}},
     {"name": "log_weight",
      "description": "Record the user's body weight (kg or lb) in Marrow and "
-                    "Apple Health, with body fat percent if they gave it.",
+                    "Apple Health, with body fat percent if they gave it. "
+                    "Returns an id that undo_entry accepts. To correct the "
+                    "value later use edit_entry.",
      "inputSchema": {"type": "object", "properties": {
          "kg": {"type": "number"}, "lb": {"type": "number"},
          "body_fat_percent": {"type": "number"}, **_WB_WHEN}}},
@@ -2158,15 +2457,17 @@ WRITE_TOOLS = [
          "exercise_minutes": {"type": "number"}, **_WB_KEY}}},
     {"name": "undo_entry",
      "description": "Take back something you did, by the id its tool "
-                    "returned. Still waiting for the phone: cancelled. "
-                    "Already applied: a meal, workout, sleep, symptom or "
-                    "mood entry is removed from Marrow and Apple Health. "
-                    "an edit, a delete or a targets change is put back as "
-                    "it was. Water and weight already on the phone can "
-                    "only be removed in the app.",
+                    "returned. One id, or ids with up to 20, each reported "
+                    "on its own. Still waiting for the phone: cancelled. "
+                    "Already applied: a meal, water, weight, workout, "
+                    "sleep, symptom or mood entry is removed from Marrow "
+                    "and Apple Health. An edit, a delete or a targets "
+                    "change is put back as it was.",
      "inputSchema": {"type": "object", "properties": {
-         "id": {"type": "string", "description": "The id a tool returned"}},
-         "required": ["id"]}},
+         "id": {"type": "string", "description": "The id a tool returned"},
+         "ids": {"type": "array", "minItems": 1, "maxItems": WB_MAX_IDS,
+                 "items": {"type": "string"},
+                 "description": "Several ids in one call, in place of id"}}}},
     {"name": "pending_entries",
      "description": "What you sent in the last 48 hours and what became "
                     "of each: queued (waiting for the phone), applied, "
@@ -2197,6 +2498,7 @@ TOOL_TITLES = {
     "nutrition_log": "Food diary",
     "strength_log": "Strength training log",
     "symptoms_and_mood": "Symptoms and mood",
+    "medications": "Medications and supplements",
     "sleep_log": "Sleep log",
     "daily_brief": "Daily brief",
     "baselines": "Your baselines",
@@ -2212,8 +2514,8 @@ TOOL_TITLES = {
     "log_sleep": "Log sleep",
     "log_symptom": "Log a symptom",
     "log_mood": "Log mood",
-    "edit_entry": "Edit a food entry",
-    "delete_entry": "Delete a food entry",
+    "edit_entry": "Edit an entry",
+    "delete_entry": "Delete entries",
     "set_targets": "Change daily targets",
     "undo_entry": "Undo a change",
 }
@@ -2251,10 +2553,13 @@ INSTRUCTIONS = (
     "Reads take days back, or from and to on the phone's calendar. Health "
     "metrics are in stored SI units and strength sets carry their unit. If the "
     "user has turned on Allow AI write in the app you can also log and change "
-    "things when they ask: meals (log_meal, edit_entry, delete_entry), water, "
-    "weight, workouts (log_workout, log_strength), sleep, symptoms, mood and "
-    "daily targets. The phone applies each change and undo_entry takes it "
-    "back. Never log, change or remove anything the user did not ask for.")
+    "things when they ask: meals, water, weight, workouts (log_workout, "
+    "log_strength), sleep, symptoms, mood and daily targets. To correct or "
+    "remove something already logged use edit_entry and delete_entry with "
+    "the entry's id: every food in nutrition_log has one, and so does the "
+    "weight and water you logged (metric_samples). The phone applies each "
+    "change and undo_entry takes it back. Never log, change or remove "
+    "anything the user did not ask for.")
 
 # Prompts: the questions people actually bring, as one click. Each says
 # which tools to call and how to speak (the user's own normal, neutral
@@ -2375,8 +2680,17 @@ def read_resource(mirror, uri):
     if not tool:
         raise RpcError(-32002, f"unknown resource: {str(uri or '')[:60]}")
     payload = call_tool(mirror, tool, {})
-    return {"contents": [{"uri": uri, "mimeType": "application/json",
-                          "text": json.dumps(payload, sort_keys=True)}]}
+    text = json.dumps(payload, sort_keys=True)
+    contents = [{"uri": uri, "mimeType": "application/json", "text": text}]
+    if uses_garmin(text):
+        contents.append({"uri": uri, "mimeType": "text/plain", "text": GARMIN_NOTE})
+    return {"contents": contents}
+
+
+def uses_garmin(text):
+    """An answer that carries Garmin data: a garmin_ metric, or a workout
+    whose source is a Garmin device."""
+    return '"garmin_' in text or '"source": "Garmin' in text
 
 
 def mcp_extra(mirror, method, params):
@@ -2400,9 +2714,12 @@ def tool_result(payload):
     """A tools/call result: the JSON as text for every client, and the
     same object as structuredContent for the clients that read it (the
     tools with an outputSchema always answer with an object)."""
-    out = {"content": [{"type": "text",
-                        "text": json.dumps(payload, sort_keys=True)}],
-           "isError": False}
+    text = json.dumps(payload, sort_keys=True)
+    out = {"content": [{"type": "text", "text": text}], "isError": False}
+    # Garmin's words go beside the data, never into it: structuredContent
+    # stays the tool's own shape.
+    if uses_garmin(text):
+        out["content"].append({"type": "text", "text": GARMIN_NOTE})
     if isinstance(payload, dict):
         out["structuredContent"] = payload
     return out
@@ -2486,18 +2803,171 @@ def _wb_meal(args, when, day, now, default=True):
     return meal
 
 
-def _wb_entry(mirror, args):
-    """An existing diary entry by id, inside the editable window."""
-    entry_id = str(args.get("entry_id") or "").strip()
-    day = mirror.entry_day(entry_id) if entry_id else None
+def _wb_find(mirror, entry_id):
+    """Where an entry id stands: (status, day, what). status is "ok",
+    "not_found", "too_old" or "not_allowed". what is "food" for a diary
+    row, or "weight", "water" or "bodyfat" for a sample an AI logged."""
+    entry_id = str(entry_id or "").strip()
+    day, what = (mirror.entry_day(entry_id) if entry_id else None), "food"
     if not day:
-        raise ValueError("No entry with that id. nutrition_log lists every "
-                         "entry with its id.")
+        found = mirror.sample_entry(entry_id) if entry_id else None
+        if not found or not found[1]:
+            return "not_found", None, None
+        what, day = found
     now = mirror.local_now()
     if day < (now - timedelta(days=WB_DAYS_BACK)).strftime("%Y-%m-%d"):
-        raise ValueError(f"That entry is more than {WB_DAYS_BACK} days old. "
-                         "Change it in the app.")
-    return entry_id, day
+        return "too_old", day, what
+    if what != "food" and "sampleids" not in (mirror.device().get("kinds") or []):
+        return "not_allowed", day, what
+    return "ok", day, what
+
+
+WB_FIND_ERRORS = {"not_found": WB_NO_ENTRY, "too_old": WB_TOO_OLD,
+                  "not_allowed": WB_UPDATE}
+
+
+def _wb_entry(mirror, args):
+    """An existing entry by id, inside the editable window: (id, day, what)."""
+    entry_id = str(args.get("entry_id") or "").strip()
+    status, day, what = _wb_find(mirror, entry_id)
+    if status != "ok":
+        raise ValueError(WB_FIND_ERRORS[status])
+    return entry_id, day, what
+
+
+# The tools that take one id or a list of them: (the one, the list).
+ID_ARGS = {"delete_entry": ("entry_id", "entry_ids"),
+           "undo_entry": ("id", "ids")}
+
+
+def normalize_ids(name, args):
+    """A list given where the single id goes (entry_id: [a, b]) is read as
+    the list form, so a client that guesses the shape still works."""
+    one, many = ID_ARGS.get(name, (None, None))
+    if (one and isinstance(args, dict) and isinstance(args.get(one), list)
+            and args.get(many) in (None, [])):
+        args = {**{k: v for k, v in args.items() if k != one},
+                many: args[one]}
+    return args
+
+
+def _wb_ids(name, args):
+    """The ids a delete_entry or undo_entry call names. Returns None for
+    the single-id form (answered exactly as before), else the list: up to
+    WB_MAX_IDS distinct ids, in the order given."""
+    one, many = ID_ARGS[name]
+    raw = args.get(many)
+    if raw is None:
+        return None
+    if args.get(one) not in (None, ""):
+        raise ValueError(f"give {one} or {many}, not both")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{many} must be a list with at least one id")
+    ids = []
+    for v in raw:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"{many} must be a list of id strings")
+        if v.strip() not in ids:
+            ids.append(v.strip()[:80])
+    if len(ids) > WB_MAX_IDS:
+        raise ValueError(f"at most {WB_MAX_IDS} ids per call")
+    return ids
+
+
+def write_cost(name, args):
+    """How many write calls a tool call counts as: one per id it names.
+    The hosted hourly limit charges this."""
+    if name not in ID_ARGS or not isinstance(args, dict):
+        return 1
+    raw = normalize_ids(name, args).get(ID_ARGS[name][1])
+    if not isinstance(raw, list):
+        return 1
+    return max(1, len({v.strip() for v in raw if isinstance(v, str)}))
+
+
+def _batch_reply(results, done):
+    """The answer for a list of ids: each id's own result, and one status
+    for the call. `done` are the per-id statuses that count as success."""
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    ok = sum(n for st, n in counts.items() if st in done)
+    out = {"status": (done[0] if ok == len(results)
+                      else "partial" if ok else "failed"),
+           "results": results, "counts": counts}
+    if counts.get("queued"):
+        out["delivery"] = WB_DELIVERY
+    return out
+
+
+def _batch_delete(mirror, ids, key, client, on_queued, max_ids):
+    """delete_entry with a list: one inbox item per id, each id reported
+    on its own. The switch and the phone's version are checked for the
+    whole call, exactly as for one id."""
+    dev = mirror.device()
+    if not dev.get("write_enabled"):
+        raise ValueError(WB_DISABLED)
+    if "delete" not in (dev.get("kinds") or []):
+        raise ValueError(WB_UPDATE)
+    results = []
+    for n, entry_id in enumerate(ids):
+        r = {"entry_id": entry_id}
+        results.append(r)
+        if max_ids is not None and n >= max_ids:
+            r.update(status="rate_limited", error=WB_HOURLY)
+            continue
+        status, day, _what = _wb_find(mirror, entry_id)
+        if status != "ok":
+            r.update(status=status, error=WB_FIND_ERRORS[status])
+            continue
+        try:
+            q = mirror.queue_write(
+                "delete", {"entry_id": entry_id, "day": day}, client,
+                f"{key}:{entry_id}" if key not in (None, "") else None)
+        except ValueError as e:
+            r.update(status=("queue_full" if str(e) == WB_QUEUE_FULL
+                             else "not_allowed"), error=str(e))
+            continue
+        r.update(id=q["id"], day=day)
+        if q["duplicate"]:
+            r.update(status="duplicate", state=q["state"])
+            continue
+        r["status"] = "queued"
+        if on_queued:
+            on_queued("delete", q["id"])
+    out = _batch_reply(results, ("queued", "duplicate"))
+    if out["counts"].get("queued"):
+        out["undo"] = "undo_entry with a result's id restores that entry"
+    return out
+
+
+def _batch_undo(mirror, ids, client, on_queued, max_ids):
+    """undo_entry with a list: each id taken back or refused on its own."""
+    results = []
+    for n, wid in enumerate(ids):
+        if max_ids is not None and n >= max_ids:
+            results.append({"target": wid, "status": "rate_limited",
+                            "error": WB_HOURLY})
+            continue
+        out = mirror.undo_write(wid, client, strict=False)
+        r = {"target": wid, "status": out["status"]}
+        if out["status"] == "queued":
+            r["id"] = out["id"]
+            if out.get("new") and on_queued:
+                on_queued("undo", out["id"])
+        for k in ("note", "error"):
+            if out.get(k):
+                r[k] = out[k]
+        results.append(r)
+    return _batch_reply(results, ("queued", "cancelled"))
+
+
+SAMPLE_EDIT = {
+    "weight": "That entry is a weight. Give its corrected value as kg or lb.",
+    "water": "That entry is water. Give its corrected amount as ml or oz.",
+    "bodyfat": "That entry is body fat. Give its corrected value as "
+               "body_fat_percent.",
+}
 
 
 def _wb_clock(mirror, value, what):
@@ -2525,12 +2995,19 @@ def _wb_choices(raw, allowed, what, limit):
     return out
 
 
-def call_write_tool(mirror, name, args, client=None, on_queued=None):
+def call_write_tool(mirror, name, args, client=None, on_queued=None,
+                    max_ids=None):
     """The write tools. `on_queued(kind, id)` fires after a new entry is
-    queued (the hosted service sends the phone a push from it)."""
+    queued (the hosted service sends the phone a push from it). `max_ids`
+    is how many ids of a list the caller's hourly limit still covers (the
+    hosted service passes it): the ids past it are reported, not queued."""
     if name == "pending_entries":
         return mirror.pending_entries()
+    args = normalize_ids(name, args)
     if name == "undo_entry":
+        ids = _wb_ids(name, args)
+        if ids is not None:
+            return _batch_undo(mirror, ids, client, on_queued, max_ids)
         out = mirror.undo_write(args.get("id"), client)
         if out.get("status") == "queued":
             if out.pop("new", False) and on_queued:
@@ -2570,30 +3047,57 @@ def call_write_tool(mirror, name, args, client=None, on_queued=None):
             k: round(sum(i[k] for i in clean), 1)
             for k in ("kcal", "protein_g", "carbs_g", "fat_g")}}
     elif name == "edit_entry":
-        entry_id, day = _wb_entry(mirror, args)
+        entry_id, day, what = _wb_entry(mirror, args)
         changes = {}
-        for field, hi in (("grams", 5000), ("kcal", 5000), ("protein_g", 1000),
-                          ("carbs_g", 1000), ("fat_g", 1000)):
+        if what != "food":
+            # A weight, water or body fat row an AI logged: one new value.
+            if any(args.get(f) is not None for f in
+                   ("scale", "grams", "kcal", "protein_g", "carbs_g", "fat_g", "meal")):
+                raise ValueError(SAMPLE_EDIT[what])
+            if what == "weight":
+                if args.get("kg") is not None:
+                    changes["kg"] = _wb_num(args, "kg", 20, 400)
+                elif args.get("lb") is not None:
+                    changes["kg"] = round(_wb_num(args, "lb", 44, 882) * 0.45359237, 3)
+            elif what == "water":
+                if args.get("ml") is not None:
+                    changes["ml"] = _wb_num(args, "ml", 1, 5000)
+                elif args.get("oz") is not None:
+                    changes["ml"] = round(_wb_num(args, "oz", 0.03, 170) * 29.5735, 1)
+            elif args.get("body_fat_percent") is not None:
+                changes["body_fat_percent"] = _wb_num(args, "body_fat_percent", 1, 75)
+            if not changes:
+                raise ValueError(SAMPLE_EDIT[what])
+        for field, hi in ((("grams", 5000), ("kcal", 5000), ("protein_g", 1000),
+                           ("carbs_g", 1000), ("fat_g", 1000))
+                          if what == "food" else ()):
             v = _wb_num(args, field, 0, hi, required=False)
             if v is not None:
                 if field == "grams" and v <= 0:
                     raise ValueError("grams must be more than 0")
                 changes[field] = v
-        meal = _wb_meal(args, None, day, mirror.local_now(), default=False)
-        if meal:
-            changes["meal"] = meal
-        scale = _wb_num(args, "scale", 0.05, 20, required=False)
-        if not changes and scale is None:
-            raise ValueError("say what to change: scale, grams, kcal, "
-                             "protein_g, carbs_g, fat_g or meal")
-        if scale is not None and any(k != "meal" for k in changes):
-            raise ValueError("give scale or new numbers, not both")
+        scale = None
+        if what == "food":
+            meal = _wb_meal(args, None, day, mirror.local_now(), default=False)
+            if meal:
+                changes["meal"] = meal
+            scale = _wb_num(args, "scale", 0.05, 20, required=False)
+            if not changes and scale is None:
+                raise ValueError("say what to change: scale, grams, kcal, "
+                                 "protein_g, carbs_g, fat_g or meal")
+            if scale is not None and any(k != "meal" for k in changes):
+                raise ValueError("give scale or new numbers, not both")
         kind = "edit"
         payload = {"entry_id": entry_id, "day": day, "scale": scale,
                    "set": changes}
         extra = {"entry_id": entry_id, "day": day}
+        if what != "food":
+            extra.update(changes)
     elif name == "delete_entry":
-        entry_id, day = _wb_entry(mirror, args)
+        ids = _wb_ids(name, args)
+        if ids is not None:
+            return _batch_delete(mirror, ids, key, client, on_queued, max_ids)
+        entry_id, day, _what = _wb_entry(mirror, args)
         kind = "delete"
         payload = {"entry_id": entry_id, "day": day}
         extra = {"entry_id": entry_id, "day": day}
@@ -2767,7 +3271,15 @@ def call_write_tool(mirror, name, args, client=None, on_queued=None):
     if on_queued:
         on_queued(kind, q["id"])
     out = {"status": "queued", "id": q["id"], **extra, "delivery": WB_DELIVERY}
-    if kind not in NO_UNDO_KINDS:
+    ids_known = "sampleids" in (mirror.device().get("kinds") or [])
+    # The ids the rows will have, so one of them can be corrected (edit_entry)
+    # or removed (delete_entry) without reading the log first.
+    if kind == "meal":
+        out["entry_ids"] = [f"{q['id']}-{n}" for n in range(len(payload["items"]))]
+    elif kind in SAMPLE_KINDS and ids_known:
+        out["entry_ids"] = [f"{q['id']}-0"] + (
+            [f"{q['id']}-1"] if payload.get("body_fat_percent") is not None else [])
+    if kind not in NO_UNDO_KINDS and (kind not in SAMPLE_KINDS or ids_known):
         out["undo"] = "undo_entry with this id"
     return out
 
@@ -3166,6 +3678,8 @@ def data_quality(mirror, args):
         sources = [s for (s,) in mirror.conn.execute(
             "SELECT source_name FROM records WHERE type=? AND day>=? "
             "GROUP BY source_name ORDER BY COUNT(*) DESC LIMIT 3", (t, floor60))]
+        if not sources and source_brand(t):
+            sources = [source_brand(t)]
         metrics.append({"key": key, "unit": unit or "", "first_day": lo, "latest_day": hi,
                         "days_with_data": cov, "coverage_pct": round(cov * 100 / days),
                         "cadence": cadence, "sources": sources,
@@ -3356,9 +3870,9 @@ def daily_brief(mirror, args):
             "how_to_read": HOW_TO_READ}
 
 
-def call_tool(mirror, name, args, client=None, on_queued=None):
+def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
     if name in WRITE_TOOL_NAMES or name == "pending_entries":
-        return call_write_tool(mirror, name, args, client, on_queued)
+        return call_write_tool(mirror, name, args, client, on_queued, max_ids)
     if name == "targets":
         return read_targets(mirror)
     if name == "daily_brief":
@@ -3413,6 +3927,9 @@ def call_tool(mirror, name, args, client=None, on_queued=None):
     if name == "symptoms_and_mood":
         days, lo, hi = window(30, 400)
         return mirror.symptoms_and_mood(days, floor=lo, ceil=hi)
+    if name == "medications":
+        days, lo, hi = window(30, 400)
+        return mirror.medications(days, floor=lo, ceil=hi)
     if name in ("metric_daily", "metric_samples"):
         if args.get("metric") in (None, ""):
             raise ValueError("metric is required: pass a key from list_metrics")
@@ -3420,6 +3937,9 @@ def call_tool(mirror, name, args, client=None, on_queued=None):
         if not t:
             raise ValueError(f"unknown metric: {args.get('metric')} "
                              "(see list_metrics)")
+        if name == "metric_samples" and is_source_key(t):
+            raise ValueError(f"{t} comes from {source_brand(t)} as one value a day: "
+                             "read it with metric_daily")
         if name == "metric_daily":
             days, lo, hi = window(30, 400)
             return {"metric": short_key(t),
@@ -3430,9 +3950,11 @@ def call_tool(mirror, name, args, client=None, on_queued=None):
         before = str(before)[:40] if before not in (None, "") else None
         rows = mirror.samples(t, days, clamp("limit", 200, 1000),
                               floor=lo, ceil=hi, before=before)
+        # A weight or water row an AI logged carries its entry id.
         return [{"start": s, "end": e,
-                 "value": num if num is not None else v, "source": src}
-                for s, e, v, num, src in rows]
+                 "value": num if num is not None else v, "source": src,
+                 **({"id": entry} if entry else {})}
+                for s, e, v, num, src, entry in rows]
     if name == "workouts":
         days, lo, hi = window(30, 400)
         return [{"activity": a, "start": s, "end": e, "duration": d,
