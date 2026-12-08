@@ -7,7 +7,7 @@ Pi, NAS, home server, old laptop):
     python3 marrow_server.py                # prints the pairing QR page URL
     python3 marrow_server.py --port 8800 --data ./data
 
-Then in Marrow on your phone: Export → Server MCP → Pair with a server → scan.
+Then in Marrow on your phone: Connects → AI → Server MCP → Pair a server → scan.
 
 What it does:
   - receives Marrow's background pushes (phone app can stay closed),
@@ -41,6 +41,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import socket
@@ -54,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
@@ -429,8 +430,8 @@ WB_PUSH_SLACK_S = 5        # a diary push this soon after the ack may predate th
 WB_INBOX_PAGE = 50
 WB_MAX_IDS = 20            # ids in one delete_entry or undo_entry call
 WB_SAMPLE_GRACE_S = 600    # applied, the sample's push not here yet: still known
-WB_DISABLED = ("Adding entries is turned off. In Marrow, open Export, "
-               "Connect your AI, and turn on Allow AI write. "
+WB_DISABLED = ("Adding entries is turned off. In Marrow, open Connects, "
+               "then AI, open this AI and turn on Allow AI write. "
                "Needs Marrow 1.3.4 or later.")
 WB_UPDATE = ("The version of Marrow on the phone cannot do that yet. Update "
              "Marrow, open it once, and try again.")
@@ -592,6 +593,44 @@ class Mirror:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
         self.conn.commit()
     def ingest(self, payload):
+        """One push from the phone, all of it or none of it.
+
+        A payload this server cannot read raises ValueError, which the
+        caller answers with a 4xx: the app then drops that one entry and
+        keeps going. Any other answer makes the app send the same entry
+        again for ever, with everything behind it waiting. Whatever goes
+        wrong, nothing half written is left for the next request to
+        commit (a diary day emptied and not refilled, say)."""
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        try:
+            return self._ingest(payload)
+        except ValueError:
+            self.conn.rollback()
+            raise
+        except (TypeError, AttributeError, KeyError, IndexError,
+                OverflowError) as e:
+            # A field of the wrong shape (a list where a number belongs,
+            # a number too large for a clock). The raw payload is already
+            # in staging.
+            self.conn.rollback()
+            raise ValueError("malformed payload: " + type(e).__name__)
+        except sqlite3.Error as e:
+            self.conn.rollback()
+            # sqlite refusing a value it was handed (a list or an object
+            # in a number's place, an integer past 64 bits) is the
+            # payload's fault. A locked or full database is this server's
+            # and stays a server error, so the phone tries again later.
+            if (isinstance(e, (sqlite3.InterfaceError, sqlite3.ProgrammingError))
+                    and "binding parameter" in str(e)) \
+                    or isinstance(e, (sqlite3.IntegrityError, sqlite3.DataError)):
+                raise ValueError("malformed payload: a value of the wrong type")
+            raise
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def _ingest(self, payload):
         stream = str(payload.get("stream") or "")
         hk_type = str(payload.get("hk_type") or "")
         if not hk_type.startswith("HK"):
@@ -638,9 +677,16 @@ class Mirror:
                     "INSERT INTO diary(entry_id,day,meal,name,grams,kcal,"
                     "protein,carbs,fat,logged_at,extra) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(entry_id) DO UPDATE SET meal=excluded.meal,"
-                    "name=excluded.name, grams=excluded.grams,"
-                    "kcal=excluded.kcal, extra=excluded.extra",
+                    # Every column, the day too: an entry moved to another
+                    # day whose new day arrives first must not stay filed
+                    # under the old one (the old day's push would then
+                    # delete it), and edited macros must not stay stale.
+                    "ON CONFLICT(entry_id) DO UPDATE SET day=excluded.day,"
+                    "meal=excluded.meal, name=excluded.name,"
+                    "grams=excluded.grams, kcal=excluded.kcal,"
+                    "protein=excluded.protein, carbs=excluded.carbs,"
+                    "fat=excluded.fat, logged_at=excluded.logged_at,"
+                    "extra=excluded.extra",
                     (str(e.get("id") or f"{day}:{n}"), day,
                      str(e.get("meal") or ""), str(e.get("name") or ""),
                      e.get("grams"), e.get("kcal"), e.get("protein"),
@@ -957,6 +1003,25 @@ class Mirror:
         last = c.execute("SELECT MAX(ts) FROM ingest_log").fetchone()[0]
         return {"records": total, "days": days, "first_day": lo,
                 "last_day": hi, "last_ingest": last}
+
+    def last_sync(self):
+        """When the phone last pushed, on the phone's own clock and in the
+        shape of "as_of" (YYYY-MM-DD HH:MM). The log keeps this server's
+        local time, which read hours stale next to as_of for anyone not
+        in the server's timezone."""
+        last = self.status().get("last_ingest")
+        try:
+            t = datetime.fromisoformat(last)
+        except (TypeError, ValueError):
+            return last
+        if t.tzinfo is None:
+            t = t.astimezone()          # naive = this server's local time
+        try:
+            off = int(self.device().get("tz_offset_seconds") or 0)
+            return t.astimezone(timezone(timedelta(seconds=off))).strftime(
+                "%Y-%m-%d %H:%M")
+        except (TypeError, ValueError, OverflowError):
+            return last
 
     # ---- write-back (see WB_SCHEMA) ----
 
@@ -1560,6 +1625,16 @@ class Mirror:
         another one."""
         return (self.conn.total_changes,
                 self.conn.execute("PRAGMA data_version").fetchone()[0])
+
+    def release_memory(self):
+        """Drop what can be rebuilt from the database: the parsed diary
+        and sqlite's page cache. For a server that keeps many mirrors
+        open (Cloud MCP). The next read loads what it needs again."""
+        self.__dict__.pop("_diet_cache", None)
+        try:
+            self.conn.execute("PRAGMA shrink_memory")
+        except sqlite3.Error:
+            pass
 
     def _cached(self, key, build):
         stamp = self._read_stamp()
@@ -2658,7 +2733,7 @@ PROMPT_TEXT = {
         "the text says otherwise. If a quantity is unclear, make a reasonable "
         "estimate and say so. Afterwards, confirm in one line what was "
         "logged. If write-back is turned off in the app, say how to turn it "
-        "on (Marrow, Export, Allow AI write)."),
+        "on (Marrow, Connects, AI, Allow AI write)."),
 }
 
 # Resources: the context an AI should have before it is asked anything.
@@ -3461,7 +3536,7 @@ def day_arg(mirror, args, key="day"):
 def clamp_int(args, key, default, lo, hi):
     try:
         v = int(args.get(key, default))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):   # Infinity overflows
         v = default
     return max(lo, min(v, hi))
 
@@ -3750,7 +3825,7 @@ def data_quality(mirror, args):
     dev = mirror.device()
     st = mirror.status()
     return {"today": today, "as_of": mirror.local_now().strftime("%Y-%m-%d %H:%M"),
-            "last_sync": st.get("last_ingest"), "window_days": days,
+            "last_sync": mirror.last_sync(), "window_days": days,
             "records": st.get("records"), "first_day": st.get("first_day"),
             "metrics": metrics, "diary": diary, "sleep": sleep, "training": training,
             "write_back": {"enabled": bool(dev.get("write_enabled")),
@@ -3894,7 +3969,7 @@ def daily_brief(mirror, args):
             "targets": ({"mode": targets.get("mode"), "progress": progress}
                         if targets else None),
             "flags": flags,
-            "data": {"last_sync": st.get("last_ingest"),
+            "data": {"last_sync": mirror.last_sync(),
                      "stale": [k for k, _ in stale],
                      "scored_against_days": window},
             "how_to_read": HOW_TO_READ}
@@ -3917,7 +3992,7 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
     def clamp(key, default, cap):
         try:
             v = int(args.get(key, default))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             v = default
         return max(1, min(v, cap))
 
@@ -4015,7 +4090,7 @@ def pair_page(pairing):
 <title>Pair Marrow</title>
 <body style="font-family:-apple-system,sans-serif;max-width:32em;margin:3em auto">
 <h2>Pair Marrow with this server</h2>
-<p>On your iPhone: <b>Marrow → Export → Server MCP → Pair with a server</b>, then scan:</p>
+<p>On your iPhone: <b>Marrow → Connects → AI → Server MCP → Pair a server</b>, then scan:</p>
 {qr}
 <p style="color:#666">Manual fallback, pairing JSON:</p>
 <pre style="background:#f4f4f2;padding:1em;overflow:auto">{info}</pre>
@@ -4037,6 +4112,14 @@ def inflate(raw, limit):
         except zlib.error:
             continue
     return None
+
+
+def same_secret(supplied, expected):
+    """Constant-time comparison that takes any header value. compare_digest
+    on two str raises TypeError when one holds a non-ASCII character, which
+    dropped the connection with a traceback instead of answering 401."""
+    return hmac.compare_digest(str(supplied).encode("utf-8", "replace"),
+                               str(expected).encode("utf-8", "replace"))
 
 
 def make_handler(mirror, app_token, mcp_token, pairing):
@@ -4067,16 +4150,33 @@ def make_handler(mirror, app_token, mcp_token, pairing):
             if not supplied and self.command == "GET":
                 q = parse_qs(urlparse(self.path).query)
                 supplied = (q.get("token") or [""])[0]
-            return hmac.compare_digest(supplied, app_token)
+            return same_secret(supplied, app_token)
 
         def _mcp_authed(self):
-            return hmac.compare_digest(self.headers.get("Authorization", ""),
-                                       f"Bearer {mcp_token}")
+            return same_secret(self.headers.get("Authorization", ""),
+                               f"Bearer {mcp_token}")
+
+        def _no_stream(self):
+            # MCP clients GET /mcp after initialize to ask for a server
+            # stream, and DELETE it to end a session. This server has
+            # neither, and the spec's answer to both is 405. (A 401 here
+            # made some clients think the token was wrong.)
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_DELETE(self):
+            if urlparse(self.path).path.rstrip("/") == "/mcp":
+                return self._no_stream()
+            return self._json(404, {"error": "not found"})
 
         def do_GET(self):
             path = urlparse(self.path).path.rstrip("/")
             if path in ("", "/health"):
                 return self._json(200, {"server": "marrow", "ok": True})
+            if path == "/mcp":
+                return self._no_stream()
             if not self._app_authed():
                 return self._json(401, {"error": "bad or missing token"})
             if path == "/pair":
@@ -4188,7 +4288,16 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                 msg = json.loads(raw)
             except Exception:
                 return self._json(400, {"error": "not JSON"})
+            if not isinstance(msg, dict):
+                # A batch (an array) or a bare value. Batches left the
+                # protocol in 2025-06-18.
+                return self._json(400, {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600,
+                              "message": "send one JSON-RPC message per request"}})
             method = msg.get("method", "")
+            if not isinstance(method, str):
+                method = ""
             if "id" not in msg:
                 return self._json(202)
             rid = msg["id"]
@@ -4205,18 +4314,23 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                     result = {}
                 elif method == "tools/list":
                     # The write tools exist once the phone has registered
-                    # for write-back (today only Marrow Connect does), so a
-                    # self-hosted server lists what actually works.
+                    # for write-back (Allow AI write on this server's row,
+                    # Marrow 1.7.1 or later), so a self-hosted server lists
+                    # what actually works.
                     with lock:
                         writes = bool(mirror.device().get("write_enabled"))
-                    result = {"tools": listed_tools(mirror, writes)}
+                        result = {"tools": listed_tools(mirror, writes)}
                 elif method == "tools/call":
                     if not isinstance(params, dict):
                         raise ValueError("params must be an object")
+                    tool_args = params.get("arguments")
+                    if tool_args is None:
+                        tool_args = {}
+                    if not isinstance(tool_args, dict):
+                        raise ValueError("arguments must be an object")
                     with lock:
-                        payload = call_tool(mirror, params.get("name", ""),
-                                            params.get("arguments") or {},
-                                            client="Your AI")
+                        payload = call_tool(mirror, str(params.get("name") or ""),
+                                            tool_args, client="Your AI")
                     result = tool_result(payload)
                 else:
                     with lock:
@@ -4246,9 +4360,11 @@ def main():
     ap.add_argument("--port", type=int, default=8800)
     ap.add_argument("--data", default="./data",
                     help="data directory (mirror + tokens)")
-    ap.add_argument("--url", default=None,
-                    help="advertised base URL for pairing "
-                         "(default http://<lan-ip>:<port>)")
+    ap.add_argument("--url", default=os.environ.get("MARROW_URL") or None,
+                    help="advertised base URL for pairing (default the "
+                         "MARROW_URL environment variable, else "
+                         "http://<lan-ip>:<port>). In Docker set it: the "
+                         "container only sees its own inner address")
     args = ap.parse_args()
 
     data = Path(args.data).resolve()
@@ -4256,7 +4372,7 @@ def main():
     app_token = load_token(data / ".app-token")
     mcp_token = load_token(data / ".mcp-token")
     mirror = Mirror(data)
-    base = args.url or f"http://{lan_ip()}:{args.port}"
+    base = (args.url or f"http://{lan_ip()}:{args.port}").rstrip("/")
     pairing = {"url": base, "token": app_token, "name": "Self-hosted server"}
 
     print(f"Marrow self-hosted server on 0.0.0.0:{args.port}")

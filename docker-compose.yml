@@ -3,6 +3,11 @@ services:
     build: .
     ports:
       - "8800:8800"
+    environment:
+      # The address your phone reaches this machine at, for the pairing
+      # URL and QR code. The container cannot see it by itself.
+      #   MARROW_URL=http://192.168.1.20:8800 docker compose up -d
+      MARROW_URL: ${MARROW_URL:-}
     volumes:
       - ./data:/data
     restart: unless-stopped

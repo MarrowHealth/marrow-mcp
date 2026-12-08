@@ -36,11 +36,17 @@ python3 marrow_server.py --port 8800 --data ./data
 or with Docker
 
 ```sh
-docker compose up -d
+MARROW_URL=http://192.168.1.20:8800 docker compose up -d   # this machine's own address
+docker compose logs marrow                                  # prints the pairing URL
 ```
 
-Open the pairing URL on any screen, then in Marrow: **Export, Server MCP,
-Pair with a server**, and scan. From then on the app's background pushes keep
+Inside a container the server only sees the container's inner address, so
+tell it the address your phone reaches this machine at with `MARROW_URL`
+(the same as `--url`). Without it the pairing URL and QR code point at an
+address nothing outside Docker can open.
+
+Open the pairing URL on any screen, then in Marrow: **Connects, AI, Server
+MCP, Pair a server**, and scan. From then on the app's background pushes keep
 the mirror current with the app closed. The app pairs over plain http only on
 your own networks (a private or tailnet IPv4 address, a `.local` or `.ts.net`
 name, a short LAN name). A public address needs https (`--url https://...`).
@@ -101,11 +107,17 @@ curl -s http://<server-ip>:8800/mcp \
 
 ## Tools
 
-Thirteen tools, all of them reads. The server also carries write tools (log a
-meal, a workout and so on), but it lists them only after a phone registers it
-for write-back, and today only Marrow Connect does that. A self-hosted server
-paired from the app serves the thirteen reads and nothing an agent can call
-writes to your health record.
+Thirteen read tools. The server also carries write tools (log a meal, water,
+weight, a workout, lifting sets, sleep, a symptom or a mood, change or remove
+a diary entry, undo), and lists them only once you allow it: in Marrow open
+Connects, AI, Server MCP, your server, and turn on **Allow AI write** (Marrow
+1.7.1 or later). Until then a self-hosted server serves the reads and nothing
+an agent can call writes to your health record.
+
+A write waits on the server until the phone picks it up, which is the next
+time Marrow opens or wakes in the background. A self-hosted server cannot
+send a push to the phone, so it is not instant. The tool's answer says so,
+and `pending_entries` shows what is still waiting.
 
 Four of them answer in the app's own terms, scored against your own trailing
 normal with the same math the app's Home page uses (the day itself excluded),
@@ -191,7 +203,7 @@ block above. Reach it from outside the LAN with `tailscale serve --bg
 
 ## The other ways in
 
-This server is one of the doors on Marrow's Export tab, and you do not need it
+This server is one of the doors on Marrow's Connects tab, and you do not need it
 to give agents access:
 
 1. **Local MCP.** Marrow runs an MCP server on the iPhone itself at
@@ -207,8 +219,9 @@ All four are in the free tier. Setup for all of them:
 
 **Marrow Connect** is the hosted Pro path: Marrow runs the mirror, and
 ChatGPT, Claude or Gemini read it with the phone asleep and nothing to run.
-It is the only door that can log for you, once you turn on Allow AI write in
-the app. <https://marrowhealthapp.com/connect>
+It can log for you as well, once you turn on Allow AI write in the app, and
+it reaches the phone with a push, so an entry lands in seconds.
+<https://marrowhealthapp.com/connect>
 
 ## Security
 

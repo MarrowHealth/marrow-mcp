@@ -4,7 +4,7 @@ One page per runtime, copy and paste. Every kit talks to the same server:
 the self-hosted mirror at `http://<server-ip>:8800/mcp` with the bearer
 token it printed on first run (`.mcp-token` in its data directory), or the
 phone's own server at `http://<phone-ip>:21212/mcp` with the token shown
-under Export, Local MCP. Only the URL and token differ.
+under Connects, AI, Local MCP. Only the URL and token differ.
 
 | Runtime | Kit |
 |---|---|

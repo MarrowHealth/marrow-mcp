@@ -256,7 +256,7 @@ def compressed_push():
 
 
 def release():
-    check("the server says 0.4.3", ms.__version__ == "0.4.3", ms.__version__)
+    check("the server says 0.4.4", ms.__version__ == "0.4.4", ms.__version__)
     reads = [t["name"] for t in ms.ANNOTATED_READ_TOOLS]
     listed = [t["name"] for t in ms.listed_tools(mirror("fresh"), writes=False)]
     check("a fresh self-hosted server lists thirteen reads, medications not among them",
