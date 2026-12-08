@@ -1308,7 +1308,7 @@ class Mirror:
             floor = (date.fromisoformat(floor) - timedelta(days=1)).isoformat()
         floor = self._floor(days + 1, floor)
         rows = self.conn.execute(
-            "SELECT start_date, end_date, value FROM records "
+            "SELECT start_date, end_date, value, COALESCE(source_name, '') FROM records "
             "WHERE type='HKCategoryTypeIdentifierSleepAnalysis' AND day>=? AND day<=? "
             "ORDER BY start_date", (floor, ceil or self.FAR)).fetchall()
         names = {"AsleepCore": "core", "AsleepDeep": "deep", "AsleepREM": "rem",
@@ -1318,7 +1318,7 @@ class Mirror:
             return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S")
 
         segs = []
-        for s, e, v in rows:
+        for s, e, v, src in rows:
             stage = names.get(v.replace("HKCategoryValueSleepAnalysis", ""))
             if not stage:
                 continue          # InBed and unknown values are not sleep
@@ -1327,15 +1327,20 @@ class Mirror:
             except ValueError:
                 continue
             if b > a:
-                segs.append((a, b, stage))
+                segs.append((a, b, stage, src))
 
         sessions, cur = [], None
-        for a, b, stage in segs:
+        for a, b, stage, _src in segs:
             if stage == "awake":
                 continue
             if cur and (a - cur[1]).total_seconds() / 3600 <= gap_hours:
+                # Only the part past what the night already covers counts:
+                # a ring and a watch recording the same night added up to
+                # 17 h inside an 8.7 h window (2026-11-29). The Marrow app
+                # counts sleep the same way.
+                fresh = max(0.0, (b - max(a, cur[1])).total_seconds()) / 3600
                 cur[1] = max(cur[1], b)
-                cur[2] += (b - a).total_seconds() / 3600
+                cur[2] += fresh
             else:
                 if cur:
                     sessions.append(cur)
@@ -1355,10 +1360,16 @@ class Mirror:
         out = []
         for key in sorted(best):
             a, b, h = best[key]
-            stages = {}
-            for s, e, stage in segs:
+            # Stages from one source, the one with the most sleep that
+            # night (richest source wins, as for steps). Each app scores
+            # stages its own way, so mixing two adds them up.
+            by_src = {}
+            for s, e, stage, src in segs:
                 if s < b + tol and e > a - tol:
-                    stages[stage] = stages.get(stage, 0.0) + (e - s).total_seconds() / 60
+                    st = by_src.setdefault(src, {})
+                    st[stage] = st.get(stage, 0.0) + (e - s).total_seconds() / 60
+            stages = max(by_src.values(), default={},
+                         key=lambda st: sum(v for k, v in st.items() if k != "awake"))
             out.append({"night": key,
                         "bedtime": a.strftime("%Y-%m-%d %H:%M"),
                         "wake": b.strftime("%Y-%m-%d %H:%M"),
