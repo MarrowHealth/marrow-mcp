@@ -207,6 +207,23 @@ DIET_COLUMNS = {
 }
 DIET_MATCH_S = 2.0   # a sample and its diary row: this close in time
 
+# Apple keeps these as fractions (0.97) under a "%" unit, and so do the
+# stored samples (metric_samples gives them as stored). The phone's own day
+# values arrive as percent (97), which is what the app shows. Until 2026-12
+# a day series mixed the two: a day with a phone value said 97 and a day
+# worked out from samples said 0.97, so a baseline over both was nonsense.
+# Every day of a series is percent now. The app's
+# HealthMetrics.percentKeys, held to it by mirror_edits_check.py.
+PERCENT_TYPES = frozenset((
+    "HKQuantityTypeIdentifierOxygenSaturation",
+    "HKQuantityTypeIdentifierWalkingAsymmetryPercentage",
+    "HKQuantityTypeIdentifierWalkingDoubleSupportPercentage",
+    "HKQuantityTypeIdentifierAppleWalkingSteadiness",
+    "HKQuantityTypeIdentifierBodyFatPercentage",
+    "HKQuantityTypeIdentifierPeripheralPerfusionIndex",
+    "HKQuantityTypeIdentifierBloodAlcoholContent",
+))
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
     uuid           TEXT UNIQUE,
@@ -220,7 +237,8 @@ CREATE TABLE IF NOT EXISTS records (
     end_date       TEXT,
     value          TEXT,
     num            REAL,
-    day            TEXT
+    day            TEXT,
+    seen           REAL
 );
 CREATE INDEX IF NOT EXISTS idx_records_type_day ON records (type, day);
 CREATE INDEX IF NOT EXISTS idx_records_day ON records (day);
@@ -402,7 +420,8 @@ def app_keys(apple_type):
 def _epoch(stamp):
     """A stored local time ("2026-12-07 19:30:00 +0100") as an instant."""
     try:
-        return datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z").timestamp()
+        return datetime.fromisoformat(
+            f"{stamp[:10]}T{stamp[11:19]}{stamp[20:23]}:{stamp[23:25]}").timestamp()
     except (TypeError, ValueError):
         return None
 
@@ -454,6 +473,9 @@ class Mirror:
         self._add_columns("strength_sets", {"kind": "TEXT", "rir": "REAL",
                                             "program_id": "TEXT",
                                             "program_day": "INTEGER"})
+        # When a sample first arrived here (2026-12). Empty on rows from
+        # before, which read as having arrived long ago.
+        self._add_columns("records", {"seen": "REAL"})
         self.staging = data_dir / "staging"
         self.staging.mkdir(exist_ok=True)
 
@@ -645,6 +667,7 @@ class Mirror:
 
         n_add = n_del = n_ignored = 0
         cur = self.conn.cursor()
+        arrived = time.time()
         for s in added:
             uuid = str(s.get("uuid") or "")
             start = str(s.get("start") or "")
@@ -725,13 +748,13 @@ class Mirror:
 
             cur.execute("""
                 INSERT INTO records(uuid,type,source_name,device,unit,
-                    start_date,end_date,value,num,day)
-                VALUES(?,?,?,?,?,?,?,?,?,?)
+                    start_date,end_date,value,num,day,seen)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(uuid) DO UPDATE SET num=excluded.num,
                     value=excluded.value, start_date=excluded.start_date,
                     end_date=excluded.end_date, day=excluded.day
                 """, (uuid, row_type, source, device, unit,
-                      start_s, end_s, text_value, num, day))
+                      start_s, end_s, text_value, num, day, arrived))
             n_add += 1
 
         touched = set()
@@ -1213,7 +1236,7 @@ class Mirror:
 
     def daily(self, apple_type, days, floor=None, ceil=None):
         floor, ceil = self._floor(days, floor), ceil or self.FAR
-        left = self.diet_leftovers(apple_type)
+        left, settled = self.diet_state(apple_type)
         if left:
             # Marrow's own food samples the diary no longer accounts for
             # are left out, and a day that had one reads from the samples
@@ -1226,13 +1249,8 @@ class Mirror:
                 if uuid not in left:
                     per = totals.setdefault(day, {})
                     per[source] = per.get(source, 0) + num
-            merged = {day: max(per.values()) for day, per in totals.items()}
-            wrong = set(left.values())
-            for day, v in self.verified(apple_type, floor, ceil).items():
-                if day not in wrong:
-                    merged[day] = v
-            return sorted(merged.items())
-        if any(h in apple_type for h in SUM_HINTS):
+            rows = sorted((day, max(per.values())) for day, per in totals.items())
+        elif any(h in apple_type for h in SUM_HINTS):
             # Phone and watch both record the same walk. A flat SUM
             # double-counts (observed +35% on steps). Per-source day totals,
             # richest source wins - the honest approximation of Apple's
@@ -1248,8 +1266,15 @@ class Mirror:
                 "SELECT day, AVG(num) FROM records "
                 "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL "
                 "GROUP BY day ORDER BY day", (apple_type, floor, ceil)).fetchall()
-        # A day the phone has scored itself reads the phone's number.
+        if apple_type in PERCENT_TYPES:
+            rows = [(day, round(v * 100, 6)) for day, v in rows]
+        # A day the phone has scored itself reads the phone's number. Not a
+        # food day that had a leftover (the phone counted it), and not one
+        # whose samples the diary accounts for one by one (see diet_state).
         ver = self.verified(apple_type, floor, ceil)
+        if left or settled:
+            skip = settled.union(left.values())
+            ver = {day: v for day, v in ver.items() if day not in skip}
         if not ver:
             return rows
         merged = dict(rows)
@@ -1270,112 +1295,207 @@ class Mirror:
         return [r[:5] for r in rows if r[5] not in left][:limit]
 
     def diet_leftovers(self, apple_type):
-        """{uuid: day} of the food samples Marrow wrote to Apple Health
-        that its diary no longer accounts for: the copy of a meal as it was
-        before an edit, or of a food since removed. Apple Health keeps one
-        when the phone could not take it out (it is locked when an AI's
-        edit arrives: Apple Health can be written then, not read), and the
-        phone sends on what Apple Health holds, so an edited 1068 kcal
-        dinner read as 523 + 915 + 1068 (support, 2026-12-08).
+        """{uuid: day} of the food samples no read counts (diet_state)."""
+        return self.diet_state(apple_type)[0]
+
+    DIET_NOTHING = ({}, frozenset())
+    DIET_CACHE_S = 60
+
+    def _read_stamp(self):
+        """Changes whenever the database does, through this connection or
+        another one."""
+        return (self.conn.total_changes,
+                self.conn.execute("PRAGMA data_version").fetchone()[0])
+
+    def _cached(self, key, build):
+        stamp = self._read_stamp()
+        cache = self.__dict__.setdefault("_diet_cache", {})
+        hit = cache.get(key)
+        now = time.time()
+        if hit and hit[0] == stamp and now - hit[1] < self.DIET_CACHE_S:
+            return hit[2]
+        out = build()
+        if self._read_stamp() == stamp:
+            cache[key] = (stamp, now, out)
+        return out
+
+    def _diary_rows(self):
+        """Every diary row with its extras read, once per change of the
+        database (a read of several nutrients asks for each of them)."""
+        def build():
+            out = []
+            for entry, day, logged, kcal, protein, carbs, fat, extra in self.conn.execute(
+                    "SELECT entry_id, day, logged_at, kcal, protein, carbs, fat, extra "
+                    "FROM diary"):
+                try:
+                    nutrients = json.loads(extra) if extra and extra != "{}" else {}
+                except ValueError:
+                    nutrients = {}
+                out.append((entry, day, logged,
+                            {"kcal": kcal, "protein": protein, "carbs": carbs, "fat": fat},
+                            nutrients if isinstance(nutrients, dict) else {}))
+            return out
+        return self._cached("rows", build)
+
+    def diet_state(self, apple_type):
+        """What the diary says about the food samples Marrow wrote to Apple
+        Health, as (left, settled).
+
+        `left` is {uuid: day} of the samples no read counts: the copy of a
+        meal as it was before an edit, or of a food since removed. Apple
+        Health keeps one when the phone could not take it out (it is locked
+        when an AI's edit arrives: Apple Health can be written then, not
+        read), and the phone sends on what Apple Health holds, so an edited
+        1068 kcal dinner read as 523 + 915 + 1068 (support, 2026-12-08).
 
         The diary is the truth for food Marrow logged, and it is what the
         app's own screens add up. A sample counts as Marrow's when its
         source has written a sample that is a diary row to the second and
         the amount. Each of that source's samples is then paired with one
         diary row: same moment and amount first, same amount within a day
-        after. What is left over, on a day whose diary this mirror holds,
-        is not read. Nothing is deleted: when the phone takes the leftover
-        out of Apple Health, or the diary row arrives, the pairing follows.
-        Water is not food here (a pour has no diary row), other apps'
-        samples are never touched, and neither is a day with no diary."""
-        if not apple_type.startswith(DIET_PREFIX) or apple_type == DIET_WATER:
-            return {}
-        stamp = self.conn.total_changes
-        cache = self.__dict__.setdefault("_diet_cache", {})
-        hit = cache.get(apple_type)
-        if hit and hit[0] == stamp:
-            return hit[1]
-        out = self._diet_leftovers(apple_type)
-        if self.conn.total_changes == stamp:
-            cache[apple_type] = (stamp, out)
-        return out
+        after. One that pairs with no row, on a day whose diary this mirror
+        holds, is left over only on evidence that its row changed or went:
+          - a row logged at its moment has its own sample (an edit keeps
+            the row's time and writes a new copy), or
+          - an AI's delete_entry removed the row it matched, or
+          - no row is at its moment and the day's diary arrived after the
+            sample did, so the diary knew of it and no longer lists it.
+        Short of that it is read. A row at its moment whose own sample is
+        not here yet (the phone is locked: the diary push gets out, Apple
+        Health cannot be read) is stood in for by the newest such sample,
+        so an edited dinner reads as it was until its new copy arrives and
+        never as nothing. A sample that got here after the day's last
+        diary push is a new food whose row is on its way.
 
-    def _diet_leftovers(self, apple_type):
+        Nothing is deleted: when the phone takes a leftover out of Apple
+        Health, or the diary row arrives, the pairing follows. Water is not
+        food here (a pour has no diary row), other apps' samples are never
+        touched, and neither is a day with no diary.
+
+        `settled` is the days whose every sample of this nutrient is
+        Marrow's and pairs with a row of that day, every row with a sample.
+        Such a day is the sum of its samples whatever the phone's own value
+        for it says: a phone up to 1.7.6 did not work a day out again when
+        a food was deleted, so its value could still hold the deleted food."""
+        if not apple_type.startswith(DIET_PREFIX) or apple_type == DIET_WATER:
+            return self.DIET_NOTHING
+        return self._cached(apple_type, lambda: self._diet_state(apple_type))
+
+    _R_OPEN, _R_PAIRED, _R_ELSEWHERE, _R_STOOD_IN = range(4)
+    _S_OPEN, _S_PAIRED, _S_ELSEWHERE, _S_STANDS_IN = range(4)
+
+    def _diet_state(self, apple_type):
         column = DIET_COLUMNS.get(apple_type)
         keys = app_keys(apple_type)
         removed = self._removed_not_pushed()
-        known = set(self._diary_seen())
-        rows = []            # [epoch, amount, day, taken]
-        for entry, day, logged, kcal, protein, carbs, fat, extra in self.conn.execute(
-                "SELECT entry_id, day, logged_at, kcal, protein, carbs, fat, extra "
-                "FROM diary"):
+        pushed = self._diary_seen()
+        known = set(pushed)
+        rows = []            # [epoch, amount, day, state]
+        gone = []            # (epoch, amount) of rows an AI removed
+        for entry, day, logged, macros, nutrients in self._diary_rows():
             known.add(day)
-            if entry in removed:
-                continue
             if column:
-                amount = {"kcal": kcal, "protein": protein,
-                          "carbs": carbs, "fat": fat}[column]
+                amount = macros[column]
             else:
-                try:
-                    nutrients = json.loads(extra or "{}")
-                except ValueError:
-                    nutrients = {}
                 amount = next((nutrients[k] for k in keys if k in nutrients), None)
-            if (isinstance(amount, (int, float)) and not isinstance(amount, bool)
+            if not (isinstance(amount, (int, float)) and not isinstance(amount, bool)
                     and amount > 0 and isinstance(logged, (int, float))):
-                rows.append([float(logged), float(amount), day, False])
-        if not known or not rows:
-            return {}
+                continue
+            if entry in removed:
+                gone.append((float(logged), float(amount)))
+            else:
+                rows.append([float(logged), float(amount), day, self._R_OPEN])
+        if not known or not (rows or gone):
+            return self.DIET_NOTHING
         first = _shift(min(known), -1)
-        samples = []         # [uuid, source, epoch, amount, day, paired]
-        for uuid, source, start, num, day in self.conn.execute(
-                "SELECT uuid, source_name, start_date, num, day FROM records "
-                "WHERE type=? AND day>=? AND num IS NOT NULL", (apple_type, first)):
+        samples = []         # [uuid, source, epoch, amount, day, state, arrived]
+        unread = set()       # days with a sample whose time cannot be read
+        for uuid, source, start, num, day, arrived in self.conn.execute(
+                "SELECT uuid, source_name, start_date, num, day, seen FROM records "
+                "WHERE type=? AND day>=? AND num IS NOT NULL ORDER BY rowid",
+                (apple_type, first)):
             at = _epoch(start)
-            if at is not None:
-                samples.append([uuid, source or "", at, num, day, False])
+            if at is None:
+                unread.add(day)
+            else:
+                samples.append([uuid, source or "", at, num, day, self._S_OPEN,
+                                arrived or 0])
         if not samples:
-            return {}
+            return self.DIET_NOTHING
         by_second = {}
         for r in rows:
             by_second.setdefault(int(r[0]), []).append(r)
         reach = int(DIET_MATCH_S) + 1
+
+        def near(at):
+            return [r for sec in range(int(at) - reach, int(at) + reach + 1)
+                    for r in by_second.get(sec, ()) if abs(r[0] - at) <= DIET_MATCH_S]
+
+        def pair(r, s):
+            same = r[2] == s[4]
+            r[3] = self._R_PAIRED if same else self._R_ELSEWHERE
+            s[5] = self._S_PAIRED if same else self._S_ELSEWHERE
+
         ours, paired = set(), 0
         for s in samples:
             best = None
-            for sec in range(int(s[2]) - reach, int(s[2]) + reach + 1):
-                for r in by_second.get(sec, ()):
-                    gap = abs(r[0] - s[2])
-                    if (not r[3] and gap <= DIET_MATCH_S and _same_amount(r[1], s[3])
-                            and (best is None or gap < best[0])):
-                        best = (gap, r)
+            for r in near(s[2]):
+                gap = abs(r[0] - s[2])
+                if (r[3] == self._R_OPEN and _same_amount(r[1], s[3])
+                        and (best is None or gap < best[0])):
+                    best = (gap, r)
             if best:
-                best[1][3] = s[5] = True
+                pair(best[1], s)
                 ours.add(s[1])
                 paired += 1
+        for at, amount in gone:
+            # A removed row's sample says whose samples these are as well.
+            ours.update(s[1] for s in samples if s[5] == self._S_OPEN
+                        and abs(s[2] - at) <= DIET_MATCH_S and _same_amount(amount, s[3]))
         if not ours:
-            return {}
+            return self.DIET_NOTHING
         by_day = {}
         for r in rows:
-            if not r[3]:
+            if r[3] == self._R_OPEN:
                 by_day.setdefault(r[2], []).append(r)
-        out = {}
         for s in samples:
-            if s[5] or s[1] not in ours:
+            if s[5] != self._S_OPEN or s[1] not in ours:
                 continue
             for day in (s[4], _shift(s[4], -1), _shift(s[4], 1)):
                 r = next((r for r in by_day.get(day, ())
-                          if not r[3] and _same_amount(r[1], s[3])), None)
+                          if r[3] == self._R_OPEN and _same_amount(r[1], s[3])), None)
                 if r:
-                    r[3] = s[5] = True
+                    pair(r, s)
                     paired += 1
                     break
-            if not s[5] and s[4] in known:
-                out[s[0]] = s[4]
+        left = {}
+        # Newest arrival first: the latest copy is the one that stands in.
+        for s in reversed(samples):
+            if s[5] != self._S_OPEN or s[1] not in ours or s[4] not in known:
+                continue
+            here = near(s[2])
+            waiting = next((r for r in here if r[3] == self._R_OPEN), None)
+            if waiting:
+                waiting[3] = self._R_STOOD_IN
+                s[5] = self._S_STANDS_IN
+            elif (here
+                  or any(abs(at - s[2]) <= DIET_MATCH_S and _same_amount(amount, s[3])
+                         for at, amount in gone)
+                  or pushed.get(s[4], 0) > s[6]):
+                left[s[0]] = s[4]
         # More left over than paired: the pairing itself is off (a diary
         # that arrived in pieces, an app that stamps differently). Read
         # everything, as before.
-        return out if len(out) <= paired else {}
+        if len(left) > paired + len(gone):
+            return self.DIET_NOTHING
+        open_days = set(unread)
+        open_days.update(r[2] for r in rows if r[3] != self._R_PAIRED)
+        open_days.update(s[4] for s in samples
+                         if s[1] not in ours
+                         or (s[5] != self._S_PAIRED and s[0] not in left))
+        settled = frozenset(s[4] for s in samples
+                            if s[4] in known and s[4] not in open_days)
+        return left, settled
 
     def workouts(self, days, floor=None, ceil=None):
         floor, ceil = self._floor(days, floor), ceil or self.FAR
@@ -2925,10 +3045,14 @@ def what_changed(mirror, args):
                            f"{_r(rm, 1):g} vs {_r(pm, 1):g}{u} before")
     metrics.sort(key=lambda e: (not e.get("notable"), -abs(e.get("z") or 0)))
 
+    removed = mirror._removed_not_pushed()
+
     def diary_days(lo, hi):
+        marks = ",".join("?" * len(removed))
         rows = mirror.conn.execute(
             "SELECT day, SUM(kcal), SUM(protein) FROM diary WHERE day>=? AND day<=? "
-            "GROUP BY day", (lo, hi)).fetchall()
+            f"AND entry_id NOT IN ({marks}) GROUP BY day",
+            (lo, hi, *sorted(removed))).fetchall()
         return {"days_logged": len(rows),
                 "kcal_per_logged_day": _r(statistics.fmean([r[1] or 0 for r in rows]))
                 if rows else None,
@@ -3120,9 +3244,10 @@ def daily_brief(mirror, args):
         value[key] = v
         metrics.append(e)
 
-    rows = mirror.conn.execute(
-        "SELECT meal, name, kcal, protein, carbs, fat FROM diary WHERE day=? "
-        "ORDER BY logged_at", (day,)).fetchall()
+    removed = mirror._removed_not_pushed()
+    rows = [r[:6] for r in mirror.conn.execute(
+        "SELECT meal, name, kcal, protein, carbs, fat, entry_id FROM diary WHERE day=? "
+        "ORDER BY logged_at", (day,)) if r[6] not in removed]
     meals = []
     for meal, _n, _k, _p, _c, _f in rows:
         if meal and meal not in meals:

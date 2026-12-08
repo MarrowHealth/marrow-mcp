@@ -296,6 +296,176 @@ check("a deletion the mirror never held changes nothing", steps.get(DAY) == 4300
 r = push(m, "step_count", "HKQuantityTypeIdentifierStepCount", deleted=["S1", "S3"])
 check("deletions are counted in the reply", r["deleted"] == 2, r)
 
+# ---- 7. Only what the diary shows to be replaced or removed is left out ----
+def arrived(m, uuid, ago):
+    """When a sample first reached the mirror, as seconds before now."""
+    m.conn.execute("UPDATE records SET seen=? WHERE uuid=?", (time.time() - ago, uuid))
+    m.conn.commit()
+
+
+def pushed(m, ago, day=DAY):
+    """When the day's diary last reached the mirror."""
+    m.conn.execute("UPDATE wb_state SET v=? WHERE k=?",
+                   (time.time() - ago, "diary_day:" + day))
+    m.conn.commit()
+
+
+# A dinner edited twice on a locked iPhone, read before it is unlocked: the
+# diary pushes get out, the new copies cannot be read from Apple Health yet.
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("B1", "08:10:00", 410.0),
+                                   sample("D1", "19:30:00", 523.0)])
+for uuid in ("B1", "D1"):
+    arrived(m, uuid, 7200)
+breakfast = row("m-breakfast", "08:10:00", 410.0, name="Oats")
+diary(m, [breakfast, row("wb_df3e8aca35903348-0", "19:30:00", 915.25)])
+check("an edited dinner whose new copy is not here yet reads as it was, never as nothing",
+      abs((kcal_of(m) or 0) - 933.0) < 0.01, kcal_of(m))
+diary(m, [breakfast, row("wb_df3e8aca35903348-0", "19:30:00", 1068.09675)])
+check("and after a second edit", abs((kcal_of(m) or 0) - 933.0) < 0.01, kcal_of(m))
+# Unlocked: Apple Health hands over both new copies, the old ones are still in it.
+push(m, "dietary_energy", ENERGY, [sample("D2", "19:30:00", 915.25),
+                                   sample("D3", "19:30:00", 1068.09675)])
+got = sorted(r["value"] for r in tool(m, "metric_samples", metric="dietary_energy_consumed",
+                                      **{"from": DAY, "to": DAY}))
+check("once the new copy arrives the dinner is that copy alone",
+      got == [410.0, 1068.09675] and abs((kcal_of(m) or 0) - 1478.09675) < 0.01, got)
+# One of two edits' copies arrived: the newest stands in, the older is left out.
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("D1", "19:30:00", 523.0)])
+push(m, "dietary_energy", ENERGY, [sample("D2", "19:30:00", 915.25)])
+push(m, "dietary_energy", ENERGY, [sample("B1", "08:10:00", 410.0)])
+diary(m, [breakfast, row("wb_df3e8aca35903348-0", "19:30:00", 1068.09675)])
+check("two old copies and no new one: the dinner reads as the newer of them",
+      abs((kcal_of(m) or 0) - 1325.25) < 0.01, kcal_of(m))
+
+# A food logged while the app was in the background: its sample is here,
+# the day's diary push is not (it follows at the app's next wake).
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("E1", "08:00:00", 400.0)])
+diary(m, [row("e1", "08:00:00", 400.0)])
+pushed(m, 600)
+push(m, "dietary_energy", ENERGY, [sample("E2", "12:00:00", 600.0)])
+check("a new food is counted before its diary row arrives",
+      kcal_of(m) == 1000.0, kcal_of(m))
+day_values(m, "dietary_energy", {DAY: 1000.0})
+check("and the phone's value for the day stands", kcal_of(m) == 1000.0, kcal_of(m))
+diary(m, [row("e1", "08:00:00", 400.0), row("e2", "12:00:00", 600.0)])
+check("and after it", kcal_of(m) == 1000.0 and not m.diet_leftovers(ENERGY), kcal_of(m))
+# The same sample once the day's diary has arrived again without a row for it.
+diary(m, [row("e1", "08:00:00", 400.0)])
+check("a food the diary listed and no longer lists is left out",
+      kcal_of(m) == 400.0, kcal_of(m))
+
+# Samples stored before the mirror noted arrivals read as old.
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("L1", "08:00:00", 400.0),
+                                   sample("L2", "12:00:00", 72.0)])
+m.conn.execute("UPDATE records SET seen=NULL")
+diary(m, [row("l1", "08:00:00", 400.0)])
+check("a sample from before arrivals were noted: the diary decides",
+      kcal_of(m) == 400.0, kcal_of(m))
+
+# A mirror made by an older server gains the column and keeps its rows.
+import sqlite3  # noqa: E402
+old_dir = Path(tempfile.mkdtemp()) / "data"
+old_dir.mkdir(parents=True)
+legacy = sqlite3.connect(old_dir / "mirror.sqlite")
+legacy.execute("CREATE TABLE records (uuid TEXT UNIQUE, type TEXT NOT NULL, "
+               "source_name TEXT, source_version TEXT, device TEXT, unit TEXT, "
+               "creation_date TEXT, start_date TEXT, end_date TEXT, value TEXT, "
+               "num REAL, day TEXT)")
+legacy.execute("INSERT INTO records(uuid,type,source_name,start_date,end_date,value,num,day) "
+               "VALUES('OLD1',?,'Marrow','2026-12-07 08:00:00 +0100',"
+               "'2026-12-07 08:00:00 +0100','400.0',400.0,?)", (ENERGY, DAY))
+legacy.commit()
+legacy.close()
+m = ms.Mirror(old_dir)
+m.local_now = lambda: ms.datetime(2026, 12, 7, 22, 0)
+push(m, "dietary_energy", ENERGY, [sample("NEW1", "12:00:00", 600.0)])
+check("an older mirror opens, keeps its rows and takes new ones",
+      kcal_of(m) == 1000.0, kcal_of(m))
+
+# ---- 8. A day value the phone never worked out again (up to 1.7.6) ----
+# A food deleted on the phone as the day's last change: its sample went,
+# the phone's day value kept it. Calories read that value once the app's
+# key found its type, so the day would have gone from right to wrong.
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("A1", "08:00:00", 410.0)])
+diary(m, [row("a1", "08:00:00", 410.0)])
+day_values(m, "dietary_energy", {DAY: 1210.0})
+check("a day the diary accounts for sample by sample reads as its samples",
+      kcal_of(m) == 410.0, kcal_of(m))
+# The phone's value stands wherever the mirror cannot account for the day.
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("A1", "08:00:00", 410.0)])
+diary(m, [row("a1", "08:00:00", 410.0), row("a2", "13:00:00", 300.0)])
+day_values(m, "dietary_energy", {DAY: 710.0})
+check("a row whose sample the mirror does not hold: the phone's value stands",
+      kcal_of(m) == 710.0, kcal_of(m))
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("A1", "08:00:00", 410.0),
+                                   sample("A2", "13:00:00", 300.0, source="Other App")])
+diary(m, [row("a1", "08:00:00", 410.0)])
+day_values(m, "dietary_energy", {DAY: 710.0})
+check("another app's food that day: the phone's value stands",
+      kcal_of(m) == 710.0, kcal_of(m))
+m = mirror()
+push(m, "dietary_energy", ENERGY, [sample("A1", "08:00:00", 410.0, day="2026-12-06")])
+day_values(m, "dietary_energy", {"2026-12-06": 999.0})
+diary(m, [row("z", "08:00:00", 50.0)])
+check("a day with no diary: the phone's value stands",
+      kcal_of(m, "2026-12-06") == 999.0, kcal_of(m, "2026-12-06"))
+
+# ---- 9. A percent metric's days are all percent, from samples or from the phone ----
+OXYGEN = "HKQuantityTypeIdentifierOxygenSaturation"
+FAT = "HKQuantityTypeIdentifierBodyFatPercentage"
+m = mirror()
+push(m, "blood_oxygen", OXYGEN, [
+    sample("O1", "03:00:00", 96.0, unit="%", source="Watch", day="2026-12-06"),
+    sample("O2", "03:00:00", 97.0, unit="%", source="Watch"),
+    sample("O3", "04:00:00", 98.0, unit="%", source="Watch")])
+day_values(m, "blood_oxygen", {DAY: 97.5})
+check("blood oxygen is stored as Apple's fraction",
+      m.conn.execute("SELECT num FROM records WHERE uuid='O1'").fetchone()[0] == 0.96)
+oxygen = tool(m, "metric_daily", metric="blood_oxygen", **{"from": "2026-12-06", "to": DAY})
+check("a day from samples and a day from the phone are both percent",
+      oxygen["days"] == {"2026-12-06": 96.0, DAY: 97.5}, oxygen)
+got = [r["value"] for r in tool(m, "metric_samples", metric="blood_oxygen",
+                                **{"from": "2026-12-06", "to": DAY})]
+check("its samples read as stored, as before", got == [0.98, 0.97, 0.96], got)
+m.ingest({"schema": 1, "stream": "body_fat_percentage", "hk_type": FAT,
+          "tz_offset_seconds": TZ, "native_scale": 0.01, "deleted": [],
+          "added": [sample("F1", "07:00:00", 22.4, unit="%", day="2026-12-06"),
+                    sample("F2", "07:00:00", 22.1, unit="%")]})
+day_values(m, "body_fat_percentage", {DAY: 22.1})
+fat = tool(m, "metric_daily", metric="body_fat_percentage", **{"from": "2026-12-06", "to": DAY})
+check("body fat: the same", fat["days"] == {"2026-12-06": 22.4, DAY: 22.1}, fat)
+base = tool(m, "baselines", metrics=["blood_oxygen"], day=DAY)
+check("a baseline over both kinds of day is on one scale",
+      base["metrics"] and 90 < base["metrics"][0]["mean_7"] < 100, base)
+if swift.exists():
+    block = re.search(r"percentKeys: Set<String> = \[(.*?)\]", swift.read_text(), re.S)
+    keys = re.findall(r'"(\w+)"', block.group(1)) if block else []
+    table = {key: "HKQuantityTypeIdentifier" + ident[0].upper() + ident[1:]
+             for ident, key in re.findall(r'\bq\(\.(\w+),\s*"(\w+)"', swift.read_text())}
+    check("every percent key of the app is known here",
+          bool(keys) and {table.get(k) for k in keys} == set(ms.PERCENT_TYPES),
+          sorted({table.get(k) for k in keys} ^ set(ms.PERCENT_TYPES)))
+
+# ---- 10. A removed food is in no total while its diary push is on the way ----
+m = mirror()
+diary(m, [row("wb_aaaa000011112222-0", "12:00:00", 300.0, name="Rice"),
+          row("wb_aaaa000011112222-1", "12:00:01", 72.0, name="Sauce")])
+m.conn.execute("UPDATE wb_state SET v=? WHERE k=?", (time.time() - 3600, "diary_day:" + DAY))
+gone = m.queue_write("delete", {"entry_id": "wb_aaaa000011112222-1", "day": DAY}, "ChatGPT")["id"]
+m.inbox_ack([{"id": gone, "ok": True, "entry_ids": []}])
+brief = tool(m, "daily_brief", day=DAY)
+check("daily_brief's food total leaves the removed food out",
+      brief["food"]["kcal"] == 300.0 and brief["food"]["entries"] == 1, brief["food"])
+changed = tool(m, "what_changed", day=DAY)
+check("what_changed's too", "372" not in str(changed), changed)
+
 print()
 if fails:
     print(f"{len(fails)} FAILED: " + "; ".join(fails))
