@@ -101,10 +101,10 @@ curl -s http://<server-ip>:8800/mcp \
 
 ## Tools
 
-Thirteen tools, all of them reads. The server also carries write tools (log a
+Fourteen tools, all of them reads. The server also carries write tools (log a
 meal, a workout and so on), but it lists them only after a phone registers it
 for write-back, and today only Marrow Connect does that. A self-hosted server
-paired from the app serves the thirteen reads and nothing an agent can call
+paired from the app serves the fourteen reads and nothing an agent can call
 writes to your health record.
 
 Four of them answer in the app's own terms, scored against your own trailing
@@ -119,7 +119,7 @@ judging a number against the population:
 | `what_changed` | The recent days against the period before them: what moved and how notable it is for you, food, training, sleep and bedtime shifts, and streams that started or stopped arriving |
 | `data_quality` | What the mirror holds and how fresh it is: per metric the latest day, coverage, cadence, sources and whether it has gone stale, plus diary, sleep and training coverage and when the phone last synced |
 
-The nine raw reads:
+The ten raw reads:
 
 | Tool | Returns |
 |---|---|
@@ -132,6 +132,7 @@ The nine raw reads:
 | `strength_log` | Every lifting set with its set type and estimated 1RM, per-exercise progression, and volume per muscle group (warm-ups left out) |
 | `sleep_log` | One night per wake day: bedtime, wake time, hours asleep, minutes per stage |
 | `symptoms_and_mood` | Symptoms with their severity, and State of Mind entries with valence, feelings and what they were about |
+| `medications` | The medications and supplements list from the app, and every dose ticked as taken, by day (app 1.7.2 and later) |
 
 Every read takes `days` back from the phone's today, or `from` and `to` on
 the phone's calendar. `metric_samples` pages with `before` (the start of the

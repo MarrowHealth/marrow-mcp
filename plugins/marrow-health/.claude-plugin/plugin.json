@@ -1,6 +1,6 @@
 {
   "name": "marrow-health",
-  "version": "0.4.0",
+  "version": "0.4.2",
   "description": "Your Apple Health data, meals, workouts and sleep in Claude Code through Marrow Connect. Slash commands for a daily brief, a weekly review, doctor prep and logging by text.",
   "author": {
     "name": "Marrow Health LLC",

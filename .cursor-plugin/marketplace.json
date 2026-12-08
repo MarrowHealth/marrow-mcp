@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Marrow Health plugins: your Apple Health data in your editor's agent",
-    "version": "0.4.0"
+    "version": "0.4.2"
   },
   "plugins": [
     {
