@@ -30,6 +30,7 @@ Bearer <mcp token>. Two separate tokens, both auto-generated in --data):
     POST /ping     pairing test
     POST /ingest   sample batches from the app (idempotent, uuid upsert)
     GET  /status   mirror summary
+    GET  /reads    when each AI last read here: client name and time only
     POST /device   the phone says whether an AI may add entries (write-back)
     GET  /inbox    entries an AI queued for the phone to apply
     POST /inbox/ack  the phone reports what it applied
@@ -4152,10 +4153,87 @@ def same_secret(supplied, expected):
                                str(expected).encode("utf-8", "replace"))
 
 
-def make_handler(mirror, app_token, mcp_token, pairing):
+class ReadLog:
+    """When an AI last read this server with the MCP token: the name its
+    client gave at initialize and a time, nothing else (no questions, no
+    answers, no data). The phone asks GET /reads so a connection turns
+    green only once its AI has really been here (Marrow 1.7.8: copying a
+    config turned it green with nothing set up).
+
+    Self-hosted only. Marrow Connect imports this module for Mirror and
+    the tools, never this class or make_handler, so the cloud keeps no
+    such log. Kept in its own small file next to the mirror, written at
+    most once a minute per client."""
+
+    MAX_CLIENTS = 50
+    NAME_MAX = 80
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.lock = threading.Lock()
+        self.clients = {}       # client name -> unix time of last read
+        self.last = None        # unix time of the last tool call or read
+        self.written = {}
+        if self.path and self.path.exists():
+            try:
+                raw = json.loads(self.path.read_text())
+                for k, v in (raw.get("clients") or {}).items():
+                    if isinstance(k, str) and isinstance(v, (int, float)):
+                        self.clients[k[:self.NAME_MAX]] = float(v)
+                if isinstance(raw.get("last"), (int, float)):
+                    self.last = float(raw["last"])
+            except Exception:
+                self.clients, self.last = {}, None
+
+    @classmethod
+    def client_name(cls, params):
+        info = params.get("clientInfo") if isinstance(params, dict) else None
+        name = info.get("name") if isinstance(info, dict) else None
+        if not isinstance(name, str):
+            return ""
+        name = "".join(c for c in name if c.isprintable()).strip()
+        return name[:cls.NAME_MAX]
+
+    def note(self, client=None, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            self.last = now
+            client = (client or "")[:self.NAME_MAX]
+            key = client
+            if client:
+                self.clients[client] = now
+                if len(self.clients) > self.MAX_CLIENTS:
+                    oldest = min(self.clients, key=self.clients.get)
+                    del self.clients[oldest]
+            due = now - self.written.get(key, 0) >= 60 or (client and key not in self.written)
+            if due:
+                self.written[key] = now
+                self._save()
+
+    def _save(self):
+        if not self.path:
+            return
+        try:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"clients": self.clients, "last": self.last}))
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def snapshot(self):
+        def iso(t):
+            return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.lock:
+            return {"clients": {k: iso(v) for k, v in sorted(self.clients.items())},
+                    "last": iso(self.last) if self.last else None}
+
+
+def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
     # One sqlite connection serves every thread: a push and a tool call must
     # not interleave their statements.
     lock = threading.RLock()
+    # Older callers and tests pass no log: reads are then kept in memory.
+    reads = reads if reads is not None else ReadLog()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = f"Marrow/{__version__}"
@@ -4223,6 +4301,8 @@ def make_handler(mirror, app_token, mcp_token, pairing):
             if path == "/inbox":
                 with lock:
                     return self._json(200, mirror.inbox_items())
+            if path == "/reads":
+                return self._json(200, reads.snapshot())
             return self._json(404, {"error": "not found"})
 
         def _decoded(self, raw):
@@ -4334,6 +4414,7 @@ def make_handler(mirror, app_token, mcp_token, pairing):
             params = msg.get("params") or {}
             try:
                 if method == "initialize":
+                    reads.note(ReadLog.client_name(params))
                     result = {"protocolVersion": PROTOCOL_VERSION,
                               "capabilities": CAPABILITIES,
                               "serverInfo": {"name": "marrow-selfhost",
@@ -4358,6 +4439,7 @@ def make_handler(mirror, app_token, mcp_token, pairing):
                         tool_args = {}
                     if not isinstance(tool_args, dict):
                         raise ValueError("arguments must be an object")
+                    reads.note()
                     with lock:
                         payload = call_tool(mirror, str(params.get("name") or ""),
                                             tool_args, client="Your AI")
@@ -4409,8 +4491,8 @@ def main():
     print(f"  pair:   {base}/pair?token={app_token}")
     print(f"  agents: {base}/mcp   (Authorization: Bearer {mcp_token})")
     ThreadingHTTPServer(("0.0.0.0", args.port),
-                        make_handler(mirror, app_token, mcp_token,
-                                     pairing)).serve_forever()
+                        make_handler(mirror, app_token, mcp_token, pairing,
+                                     ReadLog(data / ".mcp-reads.json"))).serve_forever()
 
 
 if __name__ == "__main__":
