@@ -480,9 +480,13 @@ def _same_amount(a, b):
 
 # The day values a direct source sends (the app's DirectSources.dailyKeys),
 # by key prefix, with the name that answers "where is this from".
+# Suunto, Nightscout, Runalyze and Tredict joined with app 1.7.8: until they
+# were listed here their day values were stored and no tool could name them.
 SOURCE_BRANDS = {"intervals_": "Intervals.icu", "concept2_": "Concept2",
-                 "polar_": "Polar", "wahoo_": "Wahoo", "garmin_": "Garmin"}
-SOURCE_KEY_RE = re.compile(r"^(intervals|concept2|polar|wahoo|garmin)_[a-z0-9_]{1,48}$")
+                 "polar_": "Polar", "wahoo_": "Wahoo", "suunto_": "Suunto", "garmin_": "Garmin",
+                 "nightscout_": "Nightscout", "runalyze_": "Runalyze", "tredict_": "Tredict"}
+SOURCE_KEY_RE = re.compile(r"^(intervals|concept2|polar|wahoo|suunto|garmin|nightscout|runalyze|tredict)"
+                           r"_[a-z0-9_]{1,48}$")
 # Garmin's terms: an answer that uses its data ends with this sentence (the
 # app's GarminData.aiLine, the same words on the phone's own MCP server).
 GARMIN_AI_LINE = "Insights derived in part from Garmin device-sourced data."
@@ -2039,16 +2043,22 @@ class Mirror:
                 "scale": {"valence": "-1 very unpleasant to +1 very pleasant",
                           "severity": "Apple Health words"}}
 
-    def sleep(self, days, gap_hours=3.0, min_hours=1.0, floor=None, ceil=None):
-        """Nights, attributed to the wake day, by the app's exact rule:
+    def sleep(self, days, gap_hours=3.0, min_hours=1.0, floor=None, ceil=None,
+              nap_min_hours=0.25):
+        """Sleep per wake day, by the app's exact rule (DailyMath.sleepSessions):
         asleep segments closer than `gap_hours` form one session, the
-        longest session per wake day is the night, and EVERY segment of
-        that session counts (including the ones before midnight). Summing
-        segments by their own calendar day drops the first hours of a night
-        that starts before midnight, which is how a 6 h 52 m night reads
-        as 5 h 13 m. Awake minutes are reported but not counted as sleep,
-        matching Apple Health's "time asleep". With an explicit floor the
-        nights are those that END on floor..ceil."""
+        longest session of at least `min_hours` that ends on a day is its
+        night, and EVERY segment of that session counts (including the
+        ones before midnight). Summing segments by their own calendar day
+        drops the first hours of a night that starts before midnight,
+        which is how a 6 h 52 m night reads as 5 h 13 m. Every other
+        session of at least `nap_min_hours` that ends that day is a nap and
+        counts toward the day too (app 1.7.8, after a nap was
+        missing next to Apple Health). A day with naps only still counts,
+        marked nap_only, and its bedtime and wake are the longest nap's.
+        Awake minutes are reported but not counted as sleep, matching
+        Apple Health's "time asleep". With an explicit floor the days are
+        those that END on floor..ceil."""
         first = floor
         if floor:
             floor = (date.fromisoformat(floor) - timedelta(days=1)).isoformat()
@@ -2094,33 +2104,46 @@ class Mirror:
         if cur:
             sessions.append(cur)
 
-        best = {}
+        by_day = {}
         for a, b, h in sessions:
-            if h < min_hours:
+            if h < min(min_hours, nap_min_hours):
                 continue
-            key = b.strftime("%Y-%m-%d")
-            if key not in best or h > best[key][2]:
-                best[key] = (a, b, h)
+            by_day.setdefault(b.strftime("%Y-%m-%d"), []).append((a, b, h))
 
         tol = timedelta(minutes=20)
         out = []
-        for key in sorted(best):
-            a, b, h = best[key]
+        for key in sorted(by_day):
+            # Longest first, the earlier start on a tie, as the app does.
+            ranked = sorted(by_day[key], key=lambda x: (-x[2], x[0]))
+            a, b, h = ranked[0]
+            naps = sorted((x for x in ranked[1:] if x[2] >= nap_min_hours),
+                          key=lambda x: x[0])
+            is_night = h >= min_hours
+            spans = [(a, b)] + [(x[0], x[1]) for x in naps]
             # Stages from one source, the one with the most sleep that
-            # night (richest source wins, as for steps). Each app scores
+            # day (richest source wins, as for steps). Each app scores
             # stages its own way, so mixing two adds them up.
             by_src = {}
             for s, e, stage, src in segs:
-                if s < b + tol and e > a - tol:
+                if any(s < sb + tol and e > sa - tol for sa, sb in spans):
                     st = by_src.setdefault(src, {})
                     st[stage] = st.get(stage, 0.0) + (e - s).total_seconds() / 60
             stages = max(by_src.values(), default={},
                          key=lambda st: sum(v for k, v in st.items() if k != "awake"))
-            out.append({"night": key,
-                        "bedtime": a.strftime("%Y-%m-%d %H:%M"),
-                        "wake": b.strftime("%Y-%m-%d %H:%M"),
-                        "asleep_hours": round(h, 2),
-                        "stages_min": {k: round(v) for k, v in sorted(stages.items())}})
+            entry = {"night": key,
+                     "bedtime": a.strftime("%Y-%m-%d %H:%M"),
+                     "wake": b.strftime("%Y-%m-%d %H:%M"),
+                     "asleep_hours": round(h + sum(x[2] for x in naps), 2),
+                     "stages_min": {k: round(v) for k, v in sorted(stages.items())}}
+            if naps or not is_night:
+                entry["night_hours"] = round(h, 2) if is_night else 0.0
+                entry["naps"] = [{"start": x[0].strftime("%Y-%m-%d %H:%M"),
+                                  "end": x[1].strftime("%Y-%m-%d %H:%M"),
+                                  "hours": round(x[2], 2)}
+                                 for x in (naps if is_night else [ranked[0]] + naps)]
+            if not is_night:
+                entry["nap_only"] = True
+            out.append(entry)
         if first:
             return [n for n in out if first <= n["night"] <= (ceil or self.FAR)]
         return out[-days:]
@@ -2249,9 +2272,11 @@ TOOLS = [
          "items": {"type": "array"}, "doses": {"type": "array"},
          "daily": {"type": "object"}, "note": {"type": "string"}}}},
     {"name": "sleep_log",
-     "description": "Nights of sleep, one per wake day, exactly as the app "
-                    "and Apple Health count them: bedtime, wake time, hours "
-                    "asleep, and minutes per stage (core, deep, rem, awake). "
+     "description": "Sleep per wake day, exactly as the app and Apple "
+                    "Health count it: the night's bedtime and wake time, hours "
+                    "asleep including naps that ended that day (listed under "
+                    "naps, with night_hours for the night alone), and minutes "
+                    "per stage (core, deep, rem, awake). "
                     "Use this for any sleep question instead of raw "
                     "metric_samples, which cannot be summed by calendar day.",
      "inputSchema": {"type": "object", "properties":
@@ -3312,15 +3337,18 @@ def call_write_tool(mirror, name, args, client=None, on_queued=None,
         if start < now - timedelta(days=WB_DAYS_BACK):
             raise ValueError(f"bedtime cannot be more than {WB_DAYS_BACK} days back")
         for night in mirror.sleep(WB_DAYS_BACK + 2):
-            try:
-                a = datetime.strptime(night["bedtime"], "%Y-%m-%d %H:%M")
-                b = datetime.strptime(night["wake"], "%Y-%m-%d %H:%M")
-            except (KeyError, ValueError):
-                continue
-            if start < b and end > a:
-                raise ValueError("That time already has sleep recorded "
-                                 f"({night['bedtime']} to {night['wake']}). "
-                                 "Nothing was added.")
+            # The night and, since naps count (1.7.8), each nap.
+            for lo, hi in ([(night.get("bedtime"), night.get("wake"))]
+                           + [(n.get("start"), n.get("end"))
+                              for n in night.get("naps") or []]):
+                try:
+                    a = datetime.strptime(lo, "%Y-%m-%d %H:%M")
+                    b = datetime.strptime(hi, "%Y-%m-%d %H:%M")
+                except (TypeError, ValueError):
+                    continue
+                if start < b and end > a:
+                    raise ValueError("That time already has sleep recorded "
+                                     f"({lo} to {hi}). Nothing was added.")
         kind = "sleep"
         payload = {"bedtime": bedtime, "wake": wake}
         extra = {"bedtime": bedtime, "wake": wake,
@@ -3707,8 +3735,10 @@ def what_changed(mirror, args):
     if len(rn) >= 2 and len(pn) >= 5:
         rh = statistics.fmean(n["asleep_hours"] for n in rn)
         ph = statistics.fmean(n["asleep_hours"] for n in pn)
-        shift = (statistics.fmean(_bed_minutes(n["bedtime"]) for n in rn)
-                 - statistics.fmean(_bed_minutes(n["bedtime"]) for n in pn))
+        # Bedtimes of real nights only: a naps-only day has none.
+        rb = [_bed_minutes(n["bedtime"]) for n in rn if not n.get("nap_only")]
+        pb = [_bed_minutes(n["bedtime"]) for n in pn if not n.get("nap_only")]
+        shift = (statistics.fmean(rb) - statistics.fmean(pb)) if rb and pb else 0.0
         sleep.update({"recent_hours": _r(rh, 2), "prior_hours": _r(ph, 2),
                       "change_hours": _r(rh - ph, 2),
                       "bedtime_shift_min": round(shift)})

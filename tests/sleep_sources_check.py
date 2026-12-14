@@ -93,6 +93,39 @@ SPLIT = [
 n = night(mirror_with(SPLIT))
 check("hand-off between apps: both halves count", n and abs(n["asleep_hours"] - 8.0) < 0.01, str(n))
 
+# 5. Naps count toward the day (1.7.8), like the app's DailyMath.sleepSessions.
+NIGHT = [("Apple Watch", "2026-11-28 23:00", "2026-11-29 07:00", "AsleepCore")]
+n = night(mirror_with(NIGHT + [("Apple Watch", "2026-11-29 14:00", "2026-11-29 14:45", "AsleepCore")]))
+check("night + nap: total counts the nap", n and abs(n["asleep_hours"] - 8.75) < 0.01, str(n))
+check("night + nap: night alone and the nap listed",
+      n and n.get("night_hours") == 8.0 and len(n.get("naps", [])) == 1
+      and n["naps"][0]["start"] == "2026-11-29 14:00", str(n))
+check("night + nap: bedtime and wake stay the night's",
+      n and n["bedtime"] == "2026-11-28 23:00" and n["wake"] == "2026-11-29 07:00", str(n))
+check("night + nap: the nap's stage minutes count", n and n["stages_min"].get("core") == 525, str(n))
+
+n = night(mirror_with([("Apple Watch", "2026-11-29 13:00", "2026-11-29 13:40", "AsleepCore")]))
+check("nap only: the day counts, marked nap_only",
+      n and abs(n["asleep_hours"] - 0.67) < 0.01 and n.get("nap_only") is True
+      and n.get("night_hours") == 0.0 and len(n.get("naps", [])) == 1, str(n))
+
+n = night(mirror_with(NIGHT + [("Apple Watch", "2026-11-29 12:00", "2026-11-29 12:30", "AsleepCore"),
+                               ("Apple Watch", "2026-11-29 17:00", "2026-11-29 17:20", "AsleepCore")]))
+check("two naps: both count", n and abs(n["asleep_hours"] - (8.5 + 20 / 60)) < 0.01
+      and len(n.get("naps", [])) == 2, str(n))
+
+n = night(mirror_with(NIGHT + [("Oura", "2026-11-29 06:30", "2026-11-29 07:20", "AsleepCore")]))
+check("nap over the night: only its new minutes, no nap of its own",
+      n and abs(n["asleep_hours"] - (8 + 20 / 60)) < 0.01 and "naps" not in n, str(n))
+
+n = night(mirror_with(NIGHT + [("Pillow", "2026-11-29 15:00", "2026-11-29 15:30", "AsleepCore"),
+                               ("AutoSleep", "2026-11-29 15:05", "2026-11-29 15:35", "AsleepCore")]))
+check("nap from a second app (and a third): counted once",
+      n and abs(n["asleep_hours"] - (8 + 35 / 60)) < 0.01 and len(n.get("naps", [])) == 1, str(n))
+
+n = night(mirror_with(NIGHT + [("Apple Watch", "2026-11-29 15:00", "2026-11-29 15:10", "AsleepCore")]))
+check("a 10 minute blip is not a nap", n and n["asleep_hours"] == 8.0 and "naps" not in n, str(n))
+
 if fails:
     print(f"\nsleep sources: {len(fails)} FAILED")
     sys.exit(1)

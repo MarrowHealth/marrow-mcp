@@ -142,7 +142,7 @@ The nine raw reads:
 | `workouts` | Workouts from every source: activity, start, end, duration and source |
 | `nutrition_log` | The meal diary: every logged food with full nutrient detail, by day |
 | `strength_log` | Every lifting set with its set type and estimated 1RM, per-exercise progression, and volume per muscle group (warm-ups left out) |
-| `sleep_log` | One night per wake day: bedtime, wake time, hours asleep, minutes per stage |
+| `sleep_log` | Sleep per wake day: bedtime, wake time, hours asleep including naps (each nap listed), minutes per stage |
 | `symptoms_and_mood` | Symptoms with their severity, and State of Mind entries with valence, feelings and what they were about |
 
 A fourteenth read, `medications` (the medications and supplements list and
