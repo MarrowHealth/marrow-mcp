@@ -481,8 +481,8 @@ def _same_amount(a, b):
 
 # The day values a direct source sends (the app's DirectSources.dailyKeys),
 # by key prefix, with the name that answers "where is this from".
-# Suunto, Nightscout, Runalyze and Tredict joined with app 1.7.8: until they
-# were listed here their day values were stored and no tool could name them.
+# Nightscout, Runalyze and Tredict joined with app 1.7.8: until they were
+# listed here their day values were stored and no tool could name them.
 SOURCE_BRANDS = {"intervals_": "Intervals.icu", "concept2_": "Concept2",
                  "polar_": "Polar", "wahoo_": "Wahoo", "suunto_": "Suunto", "garmin_": "Garmin",
                  "nightscout_": "Nightscout", "runalyze_": "Runalyze", "tredict_": "Tredict"}
@@ -875,6 +875,18 @@ class Mirror:
         n_add = n_del = n_ignored = 0
         cur = self.conn.cursor()
         arrived = time.time()
+        # An id this push both stores and deletes. The two lists carry no
+        # order and no times, so the only reading in which both mean
+        # something is "taken away, then written again": the id stays, with
+        # the values this push brings (see the deletes below). Where such a
+        # sample was before, its day changed too.
+        stored = set()
+        touched = set()
+        for u in {str(u) for u in deleted} & {str(s.get("uuid") or "") for s in added}:
+            was = cur.execute("SELECT type, day FROM records WHERE uuid=?",
+                              (u,)).fetchone()
+            if was:
+                touched.add(was)
         for s in added:
             uuid = str(s.get("uuid") or "")
             start = str(s.get("start") or "")
@@ -909,6 +921,7 @@ class Mirror:
                           "HKWorkoutActivityType" + str(s.get("stage") or "Workout"),
                           value, unit, source, device, start_s, end_s, day))
                 n_add += 1
+                stored.add(uuid)
                 continue
 
             if stream == "sleep":
@@ -970,11 +983,22 @@ class Mirror:
                 """, (uuid, row_type, source, device, unit,
                       start_s, end_s, text_value, num, day, entry, arrived))
             n_add += 1
+            stored.add(uuid)
 
-        touched = set()
         for u in deleted:
             row = cur.execute("SELECT type, day FROM records WHERE uuid=?",
                               (str(u),)).fetchone()
+            if str(u) in stored:
+                # Deleted and written again in this one push: an edit that
+                # kept its id (Health Connect, Android 1.7.4, sends both for
+                # an edited meal). It stays as just stored. Until 2026-12
+                # the delete ran last and the edited meal was gone here.
+                # An iPhone never sends both: Apple Health gives a sample a
+                # new id each time, and a delete on its own, or of an id an
+                # earlier push stored, deletes as always.
+                if row:
+                    touched.add(row)
+                continue
             cur.execute("DELETE FROM records WHERE uuid=?", (str(u),))
             n_del += cur.rowcount
             if row and cur.rowcount:
@@ -1436,12 +1460,15 @@ class Mirror:
                 out.add(entry)
         return out
 
-    def _unmirrored_meals(self, floor, present):
+    def _unmirrored_meals(self, floor, present, ceil=None):
         """Meals an AI queued that the diary table does not hold yet:
         still waiting for the phone, or applied with the phone's diary push
         for that day not here yet. Once that push has arrived the diary
         table is the truth (a row missing from it was deleted on the
-        phone). Yields (day, entry)."""
+        phone). Yields (day, entry). `present` holds the ids of the days
+        asked for only, so a meal on a later day is left out by its day:
+        until 2026-12 a window that ended yesterday listed a meal an AI
+        had just logged today."""
         now = time.time()
         seen = self._diary_seen()
         rows = self.conn.execute(
@@ -1456,7 +1483,7 @@ class Mirror:
                 continue
             day = str(p.get("day") or "")
             items = p.get("items") or []
-            if day < floor:
+            if day < floor or (ceil and day > ceil):
                 continue
             ids = []
             if state == "applied":
@@ -1863,7 +1890,7 @@ class Mirror:
             if nutrients:
                 e["nutrients"] = nutrients
             out.setdefault(day, []).append(e)
-        for day, e in self._unmirrored_meals(floor, present):
+        for day, e in self._unmirrored_meals(floor, present, ceil):
             out.setdefault(day, []).append(e)
         return [{"day": d, "entries": es} for d, es in sorted(out.items())]
 
@@ -2676,7 +2703,7 @@ CAPABILITIES = {"tools": {"listChanged": False},
 
 INSTRUCTIONS = (
     "This user's Marrow Health mirror: Apple Health metrics, meals, workouts, "
-    "strength sets, sleep, symptoms and mood, synced from their iPhone. Start "
+    "strength sets, sleep, symptoms and mood, synced from their phone. Start "
     "with daily_brief (today in the app's own terms, each value scored against "
     "the user's own normal) or what_changed for a review. baselines says "
     "whether a number is high or low for this person. data_quality says what "
