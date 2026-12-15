@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -475,6 +476,24 @@ def _epoch(stamp):
         return None
 
 
+def _finite(v):
+    """A number as sent, or None when it is NaN or infinite (JSON's NaN,
+    Infinity or 1e999). Stored, such a value came back out of every read
+    as a bare Infinity, which is not JSON, and the AI's client failed on
+    the whole answer. Anything that is not a float is passed through."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def _json_text(v):
+    """A nested value as stored JSON text, without NaN or Infinity."""
+    try:
+        return json.dumps(v, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return "{}"
+
+
 def _same_amount(a, b):
     return abs(a - b) <= 0.005 + 0.001 * max(abs(a), abs(b))
 
@@ -683,8 +702,8 @@ class Mirror:
         if stream == "diary_day":
             day = str(payload.get("day") or "")
             entries = payload.get("entries") or []
-            if not day or not isinstance(entries, list):
-                raise ValueError("diary_day needs day and entries")
+            if not DAY_RE.match(day) or not isinstance(entries, list):
+                raise ValueError("diary_day needs day (YYYY-MM-DD) and entries")
             cur = self.conn.cursor()
             cur.execute("DELETE FROM diary WHERE day=?", (day,))
             n = 0
@@ -707,9 +726,10 @@ class Mirror:
                     "extra=excluded.extra",
                     (str(e.get("id") or f"{day}:{n}"), day,
                      str(e.get("meal") or ""), str(e.get("name") or ""),
-                     e.get("grams"), e.get("kcal"), e.get("protein"),
-                     e.get("carbs"), e.get("fat"), e.get("created"),
-                     json.dumps(e.get("extra") or {}, separators=(",", ":"))))
+                     _finite(e.get("grams")), _finite(e.get("kcal")),
+                     _finite(e.get("protein")), _finite(e.get("carbs")),
+                     _finite(e.get("fat")), _finite(e.get("created")),
+                     _json_text(e.get("extra") or {})))
                 n += 1
             cur.execute("INSERT INTO ingest_log VALUES(?,?,?,?,?)",
                         (datetime.now().isoformat(timespec="seconds"),
@@ -805,7 +825,7 @@ class Mirror:
             n = 0
             for day, v in days_map.items():
                 if (not DAY_RE.match(str(day)) or isinstance(v, bool)
-                        or not isinstance(v, (int, float)) or v != v):
+                        or not isinstance(v, (int, float)) or _finite(v) is None):
                     continue
                 cur.execute(
                     "INSERT INTO daily_verified(type,day,value,unit) VALUES(?,?,?,?) "
@@ -856,7 +876,7 @@ class Mirror:
                 if kind not in SET_KINDS:
                     kind = "work"
                 rir = s.get("rir")
-                rir = float(rir) if isinstance(rir, (int, float)) else None
+                rir = _finite(float(rir)) if isinstance(rir, (int, float)) else None
                 cur.execute(
                     "INSERT INTO strength_sets(uuid,session_id,session_name,"
                     "exercise,idx,weight,unit,reps,done_at,day,muscles,"
@@ -873,7 +893,7 @@ class Mirror:
                     "program_day=excluded.program_day",
                     (str(s.get("id") or f"{sid}:{s.get('idx')}"), sid, name,
                      str(s.get("exercise") or ""), s.get("idx"),
-                     s.get("weight"), unit, s.get("reps"), done_s, day,
+                     _finite(s.get("weight")), unit, _finite(s.get("reps")), done_s, day,
                      json.dumps(s.get("muscles") or [],
                                 separators=(",", ":")),
                      kind, rir, program_id, program_day))
@@ -932,11 +952,12 @@ class Mirror:
                         day=excluded.day
                     """, (uuid,
                           "HKWorkoutActivityType" + str(s.get("stage") or "Workout"),
-                          value, unit, source, device, start_s, end_s, day))
+                          _finite(value), unit, source, device, start_s, end_s, day))
                 n_add += 1
                 stored.add(uuid)
                 continue
 
+            value_row = False
             if stream == "sleep":
                 row_type = "HKCategoryTypeIdentifierSleepAnalysis"
                 text_value = STAGEMAP.get(str(s.get("stage") or ""),
@@ -961,6 +982,7 @@ class Mirror:
                     num = None
                 text_value = str(s.get("stage") or "")
             elif stream in KEYMAP:
+                value_row = True
                 row_type, scale = KEYMAP[stream]
                 try:
                     num = float(value) * scale
@@ -969,6 +991,7 @@ class Mirror:
                     continue
                 text_value = repr(num)
             elif hk_type.startswith("HK"):
+                value_row = True
                 # Generic path: payload carries its own Apple-native type +
                 # scale, so app streams added later land with zero server
                 # updates.
@@ -983,6 +1006,11 @@ class Mirror:
                 n_ignored += 1   # unknown, kept in staging. Never 4xx
                 continue
 
+            if num is not None and not math.isfinite(num):
+                if value_row:
+                    n_ignored += 1   # the value is all there is
+                    continue
+                num = None           # a symptom or mood: keep the entry
             if row_type not in SAMPLE_TYPES:
                 entry = None
             cur.execute("""

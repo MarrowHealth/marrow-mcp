@@ -100,6 +100,49 @@ def body_after_auth():
 
 body_after_auth()
 
+
+def finite_and_days():
+    A = {"X-HealthBridge-Token": APP, "Content-Type": "application/json"}
+    sample = ('{"stream":"resting_hr","hk_type":"HKQuantityTypeIdentifierRestingHeartRate",'
+              '"tz_offset_seconds":0,"added":[{"uuid":"inf-%d","start":"2026-12-02T10:00:00Z",'
+              '"end":"2026-12-02T10:00:00Z","value":%s}]}')
+    for i, raw in enumerate(("1e999", "Infinity", "-Infinity", "NaN")):
+        st, out = post("/ingest", sample % (i, raw), A)
+        check(f"finite: a sample of {raw} is answered and left out",
+              st == 200 and json.loads(out)["ignored"] == 1)
+    post("/ingest", '{"stream":"daily_series","type":"resting_heart_rate",'
+                    '"days":{"2026-12-01":Infinity,"2026-12-03":60}}', A)
+    post("/ingest", '{"stream":"diary_day","day":"2026-12-02","entries":'
+                    '[{"id":"e-inf","name":"x","kcal":1e999,"extra":{"a":NaN}}]}', A)
+    post("/ingest", '{"stream":"strength_session","session":{"id":"s-inf"},"sets":'
+                    '[{"id":"set-inf","exercise":"Squat","weight":Infinity,"reps":5,'
+                    '"done_at":"2026-12-02T10:00:00Z"}]}', A)
+    check("finite: a finite sample still lands",
+          json.loads(post("/ingest", sample % (9, "61"), A)[1])["added"] == 1)
+    for tool, args in (("metric_daily", {"metric": "resting_heart_rate", "days": 400}),
+                       ("metric_samples", {"metric": "resting_heart_rate", "days": 400}),
+                       ("nutrition_log", {"days": 400}),
+                       ("strength_log", {"days": 400}),
+                       ("list_metrics", {})):
+        out = ms.call_tool(MIRROR, tool, args)
+        try:
+            json.dumps(out, allow_nan=False)
+            ok = True
+        except ValueError:
+            ok = False
+        check(f"finite: {tool} answers valid JSON", ok)
+    days = ms.call_tool(MIRROR, "metric_daily", {"metric": "resting_heart_rate", "days": 400})
+    check("finite: the finite day value is kept", "2026-12-03" in json.dumps(days))
+    check("days: a diary day that is not a date is refused",
+          post("/ingest", {"stream": "diary_day", "day": "not-a-day",
+                           "entries": [{"id": "e1", "kcal": 5}]}, A)[0] == 400)
+    check("days: a real diary day still lands",
+          post("/ingest", {"stream": "diary_day", "day": "2026-12-01",
+                           "entries": [{"id": "e1", "kcal": 5}]}, A)[0] == 200)
+
+
+finite_and_days()
+
 if failures:
     print(f"FAIL (pre-release): {failures} failures")
     sys.exit(1)
