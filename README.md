@@ -46,7 +46,7 @@ tell it the address your phone reaches this machine at with `MARROW_URL`
 address nothing outside Docker can open.
 
 Open the pairing URL on any screen, then in Marrow: **Connects, AI &
-Exports, Your own server, Pair a server**, and scan (before Marrow 1.8:
+Exports, Self-hosted, Your own server, Pair a server**, and scan (before Marrow 1.8:
 Connects, AI, Server MCP). From then on the app's background pushes keep
 the mirror current with the app closed. The app pairs over plain http only on
 your own networks (a private or tailnet IPv4 address, a `.local` or `.ts.net`
@@ -111,7 +111,7 @@ curl -s http://<server-ip>:8800/mcp \
 Thirteen read tools. The server also carries write tools (log a meal, water,
 weight, a workout, lifting sets, sleep, a symptom or a mood, change or remove
 a diary entry, undo), and lists them only once you allow it: in Marrow open
-Connects, AI & Exports, Your own server, and turn on **Allow AI write** (Marrow
+Connects, AI & Exports, Self-hosted, Your own server, and turn on **Allow AI write** (Marrow
 1.7.1 or later). Until then a self-hosted server serves the reads and nothing
 an agent can call writes to your health record.
 

@@ -7,7 +7,7 @@ Pi, NAS, home server, old laptop):
     python3 marrow_server.py                # prints the pairing QR page URL
     python3 marrow_server.py --port 8800 --data ./data
 
-Then in Marrow on your phone: Connects → AI & Exports → Your own server →
+Then in Marrow on your phone: Connects → AI & Exports → Self-hosted → Your own server →
 Pair a server → scan (Marrow 1.8. Before it: Connects → AI → Server MCP).
 
 What it does:
@@ -4197,7 +4197,7 @@ def pair_page(pairing):
 <title>Pair Marrow</title>
 <body style="font-family:-apple-system,sans-serif;max-width:32em;margin:3em auto">
 <h2>Pair Marrow with this server</h2>
-<p>On your phone: <b>Marrow → Connects → AI &amp; Exports → Your own server → Pair a server</b>, then scan:</p>
+<p>On your phone: <b>Marrow → Connects → AI &amp; Exports → Self-hosted → Your own server → Pair a server</b>, then scan:</p>
 {qr}
 <p style="color:#666">Manual fallback, pairing JSON:</p>
 <pre style="background:#f4f4f2;padding:1em;overflow:auto">{shown}</pre>
