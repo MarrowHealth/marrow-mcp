@@ -45,8 +45,9 @@ tell it the address your phone reaches this machine at with `MARROW_URL`
 (the same as `--url`). Without it the pairing URL and QR code point at an
 address nothing outside Docker can open.
 
-Open the pairing URL on any screen, then in Marrow: **Connects, AI, Server
-MCP, Pair a server**, and scan. From then on the app's background pushes keep
+Open the pairing URL on any screen, then in Marrow: **Connects, AI &
+Exports, Your own server, Pair a server**, and scan (before Marrow 1.8:
+Connects, AI, Server MCP). From then on the app's background pushes keep
 the mirror current with the app closed. The app pairs over plain http only on
 your own networks (a private or tailnet IPv4 address, a `.local` or `.ts.net`
 name, a short LAN name). A public address needs https (`--url https://...`).
@@ -110,7 +111,7 @@ curl -s http://<server-ip>:8800/mcp \
 Thirteen read tools. The server also carries write tools (log a meal, water,
 weight, a workout, lifting sets, sleep, a symptom or a mood, change or remove
 a diary entry, undo), and lists them only once you allow it: in Marrow open
-Connects, AI, Server MCP, your server, and turn on **Allow AI write** (Marrow
+Connects, AI & Exports, Your own server, and turn on **Allow AI write** (Marrow
 1.7.1 or later). Until then a self-hosted server serves the reads and nothing
 an agent can call writes to your health record.
 
@@ -147,7 +148,7 @@ The nine raw reads:
 
 A fourteenth read, `medications` (the medications and supplements list and
 every dose ticked as taken, by day), is listed once the phone sends them.
-Through app 1.7.6 medications stay on the phone, so today it is not listed.
+Marrow 1.8 sends them. Through app 1.7.6 they stayed on the phone.
 
 Every read takes `days` back from the phone's today, or `from` and `to` on
 the phone's calendar. `metric_samples` pages with `before` (the start of the
@@ -199,7 +200,8 @@ if that is all you need. They stop where this server starts:
 **OpenClaw / Hermes / any agent on a home machine.** Point the agent's MCP
 config at the server URL with the bearer token, exactly as in the `mcp.json`
 block above. Reach it from outside the LAN with `tailscale serve --bg
---https=8800 http://127.0.0.1:8800` and use the tailnet URL.
+--https=8800 http://127.0.0.1:8800` and use the tailnet URL. Start the
+server with `--host 127.0.0.1` so the plain http port stays off the LAN.
 
 ## The other ways in
 
@@ -229,8 +231,19 @@ it reaches the phone with a push, so an entry lands in seconds.
   the open internet.** If you need it remotely, front it with
   `tailscale serve`, Caddy, or an equivalent so the transport is HTTPS and the
   device is authenticated before the bearer token is ever presented.
+- The server listens on every interface by default so the phone can reach
+  it. Behind `tailscale serve` or a reverse proxy on the same machine, start
+  it with `--host 127.0.0.1` (or `MARROW_HOST=127.0.0.1`) so only the proxy
+  can reach it, and with `--url` set to the proxy's https address so the
+  phone pairs through it.
 - Two separate tokens live in `--data`: `.app-token` for the phone's pushes and
-  `.mcp-token` for agents. Rotating one does not disturb the other.
+  `.mcp-token` for agents. Rotating one does not disturb the other. To rotate
+  one, stop the server, delete the file and start it again. A new token is
+  made, and the phone pairs again (app token) or each agent gets the new one
+  (MCP token).
+- `--data` is owner-only. It holds your mirror, the raw pushes of the last
+  30 days and both tokens. The startup lines print both tokens, so treat the
+  server's log the same way.
 - Ingest is idempotent and UUID-keyed, so a replayed batch cannot double-count.
 
 ## Status
