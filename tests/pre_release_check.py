@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Review fixes before the app's 1.8 release, with made-up data.
+"""Review fixes before the app's 1.8 release, with made-up data. The same
+file runs in the marrow-mcp package and in the app repo (server/selfhost).
 
     python3 tests/pre_release_check.py
 """
@@ -15,7 +16,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+for where in (ROOT / "server" / "selfhost", ROOT):
+    if (where / "marrow_server.py").exists():
+        sys.path.insert(0, str(where))
 import marrow_server as ms  # noqa: E402
 
 failures = 0
@@ -176,8 +179,18 @@ def startup():
               ms.parse_args([]).host == "0.0.0.0")
         check("host: --host 127.0.0.1 listens on loopback only",
               ms.parse_args(["--host", "127.0.0.1"]).host == "127.0.0.1")
+        check("host: --bind is the same option (the app repo's name for it)",
+              ms.parse_args(["--bind", "127.0.0.1"]).host == "127.0.0.1"
+              and ms.parse_args(["--bind=::1"]).host == "::1")
+        check("host: the 0.4.4 options are all still taken",
+              vars(ms.parse_args(["--port", "9900", "--data", "/x", "--url", "http://h:9900"]))
+              == {"host": "0.0.0.0", "port": 9900, "data": "/x", "url": "http://h:9900"})
+        check("host: the 0.4.4 defaults are unchanged (port 8800, ./data)",
+              ms.parse_args([]).port == 8800 and ms.parse_args([]).data == "./data")
         os.environ["MARROW_HOST"] = "127.0.0.1"
         check("host: MARROW_HOST sets it too", ms.parse_args([]).host == "127.0.0.1")
+        check("host: the command line wins over MARROW_HOST",
+              ms.parse_args(["--bind", "0.0.0.0"]).host == "0.0.0.0")
     finally:
         os.environ.pop("MARROW_HOST", None)
         if env is not None:
@@ -196,7 +209,7 @@ def pairing_line_in_logs():
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
-    proc = subprocess.Popen([sys.executable, str(ROOT / "marrow_server.py"),
+    proc = subprocess.Popen([sys.executable, str(Path(ms.__file__).resolve()),
                              "--host", "127.0.0.1", "--port", str(port),
                              "--data", str(d / "data")],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
@@ -230,6 +243,9 @@ def pair_page():
     check("pair: the page is not cached and sends no referrer",
           r.status == 200 and r.getheader("Cache-Control") == "no-store"
           and r.getheader("Referrer-Policy") == "no-referrer")
+    check("pair: the page may not be framed",
+          r.getheader("X-Frame-Options") == "DENY"
+          and "frame-ancestors 'none'" in (r.getheader("Content-Security-Policy") or ""))
 
 
 pair_page()

@@ -8,6 +8,7 @@ compressed push.
 """
 import gzip
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -256,7 +257,19 @@ def compressed_push():
 
 
 def release():
-    check("the server says 0.4.4", ms.__version__ == "0.4.4", ms.__version__)
+    # The package says its version in pyproject.toml. The app repo's copy
+    # of this file may carry its own (the one place the two may differ).
+    project = ROOT / "pyproject.toml"
+    if project.exists():
+        want = re.search(r'^version = "([^"]+)"', project.read_text(), re.M).group(1)
+        check(f"the server says {want}, as pyproject.toml does", ms.__version__ == want, ms.__version__)
+        others = {"server.json": re.findall(r'"version": "([^"]+)"', (ROOT / "server.json").read_text()),
+                  "mcpb/manifest.json": json.loads((ROOT / "mcpb" / "manifest.json").read_text())["version"]}
+        check("server.json and the bundle manifest carry the same version",
+              others["server.json"] == [want, want] and others["mcpb/manifest.json"] == want, str(others))
+    else:
+        check("the server says a version", re.fullmatch(r"\d+\.\d+\.\d+", ms.__version__) is not None,
+              ms.__version__)
     reads = [t["name"] for t in ms.ANNOTATED_READ_TOOLS]
     listed = [t["name"] for t in ms.listed_tools(mirror("fresh"), writes=False)]
     check("a fresh self-hosted server lists thirteen reads, medications not among them",

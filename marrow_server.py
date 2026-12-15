@@ -59,7 +59,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
@@ -4283,6 +4283,9 @@ class ReadLog:
                 if len(self.clients) > self.MAX_CLIENTS:
                     oldest = min(self.clients, key=self.clients.get)
                     del self.clients[oldest]
+                    # Or `written` grows by one entry for every name an
+                    # agent ever gave, for as long as the server runs.
+                    self.written.pop(oldest, None)
             due = now - self.written.get(key, 0) >= 60 or (client and key not in self.written)
             if due:
                 self.written[key] = now
@@ -4317,6 +4320,14 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
         server_version = f"Marrow/{__version__}"
         protocol_version = "HTTP/1.1"
         timeout = 30          # a peer that stops sending frees the thread
+
+        def handle_one_request(self):
+            """One request. A caller that resets the connection has left:
+            nothing to tell anyone, and no traceback on the console."""
+            try:
+                super().handle_one_request()
+            except (ConnectionResetError, BrokenPipeError):
+                self.close_connection = True
 
         def log_message(self, *a):
             pass
@@ -4375,8 +4386,10 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Content-Security-Policy",
-                                 "default-src 'none'; img-src data:; style-src 'unsafe-inline'")
+                                 "default-src 'none'; img-src data:; "
+                                 "style-src 'unsafe-inline'; frame-ancestors 'none'")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -4425,6 +4438,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                 self.close_connection = True
                 return self._json(400, {"error": "bad length"})
             if length <= 0 or length > MAX_BODY:
+                # Unread, so the connection ends here: what follows the
+                # headers must not be read as the next request.
                 self.close_connection = True
                 return self._json(411 if length <= 0 else 413,
                                   {"error": "bad length"})
@@ -4581,12 +4596,16 @@ def private_data_dir(path):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--host", default=os.environ.get("MARROW_HOST") or "0.0.0.0",
+    # --bind is the same option under the name the app repo's copy used
+    # first. Both stay, so no command line written for either breaks.
+    ap.add_argument("--host", "--bind", dest="host",
+                    default=os.environ.get("MARROW_HOST") or "0.0.0.0",
                     help="address to listen on (default the MARROW_HOST "
                          "environment variable, else 0.0.0.0, every "
                          "interface, so the phone can reach it). Use "
                          "127.0.0.1 behind tailscale serve or a reverse "
-                         "proxy on the same machine")
+                         "proxy on the same machine. --bind is the same "
+                         "option")
     ap.add_argument("--port", type=int, default=8800)
     ap.add_argument("--data", default="./data",
                     help="data directory (mirror + tokens)")

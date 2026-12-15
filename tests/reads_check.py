@@ -19,7 +19,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+for where in (ROOT / "server" / "selfhost", ROOT):
+    if (where / "marrow_server.py").exists():
+        sys.path.insert(0, str(where))
 import marrow_server as ms  # noqa: E402
 
 failures = 0

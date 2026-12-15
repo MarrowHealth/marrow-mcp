@@ -296,6 +296,97 @@ check("a deletion the mirror never held changes nothing", steps.get(DAY) == 4300
 r = push(m, "step_count", "HKQuantityTypeIdentifierStepCount", deleted=["S1", "S3"])
 check("deletions are counted in the reply", r["deleted"] == 2, r)
 
+# ---- 6b. One push that deletes an id and writes it again ----
+# Health Connect keeps a record's id through an edit. Android 1.7.4 sends
+# the edited meal as a delete and a rewrite of the same id in one push,
+# and the lists carry no order, so the rewrite is what stays.
+def held(m, uuid, table="records"):
+    col = "num" if table == "records" else "duration"
+    got = m.conn.execute(f"SELECT {col}, day FROM {table} WHERE uuid=?", (uuid,)).fetchone()
+    return tuple(got) if got else None
+
+
+m = mirror()
+HC = "5f0c1d2e-meal:dietary_energy"
+push(m, "dietary_energy", ENERGY, [sample(HC, "19:00:00", 500.0, source="Lose It"),
+                                   sample("HC-other", "08:00:00", 300.0, source="Lose It")])
+day_values(m, "dietary_energy", {DAY: 800.0})
+r = push(m, "dietary_energy", ENERGY, [sample(HC, "19:00:00", 650.0, source="Lose It")],
+         deleted=[HC])
+check("an id deleted and written again in one push stays, with the new value",
+      held(m, HC) == (650.0, DAY), held(m, HC))
+check("the reply counts it as stored, not as deleted",
+      r["added"] == 1 and r["deleted"] == 0, r)
+check("its day reads the new value, not the phone's older total",
+      kcal_of(m) == 950.0, kcal_of(m))
+check("the other sample of the day is untouched", held(m, "HC-other") == (300.0, DAY))
+day_values(m, "dietary_energy", {DAY: 950.0})
+check("the phone's next value for the day is taken as always", kcal_of(m) == 950.0, kcal_of(m))
+
+# The edit moved the meal to the day before: both days change.
+r = push(m, "dietary_energy", ENERGY,
+         [sample(HC, "19:00:00", 650.0, source="Lose It", day="2026-12-06")], deleted=[HC])
+check("written again on another day: it is there, and gone from the first day",
+      held(m, HC) == (650.0, "2026-12-06") and kcal_of(m) == 300.0,
+      (held(m, HC), kcal_of(m)))
+
+# What a delete still does.
+r = push(m, "dietary_energy", ENERGY, deleted=[HC])
+check("a delete on its own, of an id an earlier push stored, deletes",
+      held(m, HC) is None and r["deleted"] == 1, r)
+r = push(m, "dietary_energy", ENERGY, [sample("HC-new", "12:00:00", 200.0)],
+         deleted=["HC-other"])
+check("a push that stores one id and deletes another does both",
+      held(m, "HC-new") == (200.0, DAY) and held(m, "HC-other") is None
+      and r["added"] == 1 and r["deleted"] == 1, r)
+r = push(m, "dietary_energy", ENERGY, [sample("HC-first", "13:00:00", 120.0)],
+         deleted=["HC-first"])
+check("an id first seen in a push that names it in both lists is stored",
+      held(m, "HC-first") == (120.0, DAY) and r["deleted"] == 0, r)
+bad = dict(sample("HC-new", "12:00:00", 999.0), start="")
+r = push(m, "dietary_energy", ENERGY, [bad], deleted=["HC-new"])
+check("a rewrite the mirror cannot read does not stop the delete",
+      held(m, "HC-new") is None and r["deleted"] == 1 and r["ignored"] == 1, r)
+r = push(m, "dietary_energy", ENERGY, [sample("HC-first", "13:00:00", 130.0)])
+r = push(m, "dietary_energy", ENERGY, deleted=["HC-first"])
+check("a rewrite in one push and a delete in the next: deleted",
+      held(m, "HC-first") is None and r["deleted"] == 1, r)
+
+RUN = {"uuid": "hc-run-1", "start": iso("07:00:00"), "end": iso("07:30:00"),
+       "value": 1800, "unit": "s", "source": "Fitbit", "device": "", "stage": "Running"}
+push(m, "workout", "HKWorkoutTypeIdentifier", [RUN])
+r = push(m, "workout", "HKWorkoutTypeIdentifier", [dict(RUN, value=2400)],
+         deleted=["hc-run-1"])
+check("a workout deleted and written again in one push stays, with the new length",
+      held(m, "hc-run-1", "workouts") == (2400.0, DAY) and r["deleted"] == 0,
+      held(m, "hc-run-1", "workouts"))
+r = push(m, "workout", "HKWorkoutTypeIdentifier", deleted=["hc-run-1"])
+check("and a delete on its own takes the workout away",
+      held(m, "hc-run-1", "workouts") is None and r["deleted"] == 1, r)
+
+# The plain server (server/healthbridge_server.py) follows the same rule.
+plain_dir = ROOT / "server"
+if (plain_dir / "healthbridge_server.py").exists():
+    sys.path.insert(0, str(plain_dir))
+    import healthbridge_server as hb  # noqa: E402
+    plain = hb.Server(Path(tempfile.mkdtemp()) / "server.sqlite", "t")
+
+    def plain_push(added=(), deleted=()):
+        return plain.ingest({"schema": 1, "stream": "dietary_energy", "hk_type": ENERGY,
+                             "tz_offset_seconds": TZ, "native_scale": 1,
+                             "added": list(added), "deleted": list(deleted)})
+
+    def plain_held(uuid):
+        got = plain.conn.execute("SELECT num FROM records WHERE uuid=?", (uuid,)).fetchone()
+        return got[0] if got else None
+
+    plain_push([sample(HC, "19:00:00", 500.0)])
+    plain_push([sample(HC, "19:00:00", 650.0)], deleted=[HC])
+    check("plain server: deleted and written again in one push stays", plain_held(HC) == 650.0,
+          plain_held(HC))
+    plain_push(deleted=[HC])
+    check("plain server: a delete on its own deletes", plain_held(HC) is None)
+
 # ---- 7. Only what the diary shows to be replaced or removed is left out ----
 def arrived(m, uuid, ago):
     """When a sample first reached the mirror, as seconds before now."""
