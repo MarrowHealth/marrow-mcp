@@ -186,6 +186,35 @@ def startup():
 
 startup()
 
+def pairing_line_in_logs():
+    """Under Docker or systemd stdout is a pipe, not a terminal: the
+    pairing link must reach it while the server runs."""
+    import subprocess
+    import time
+    d = Path(tempfile.mkdtemp())
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    proc = subprocess.Popen([sys.executable, str(ROOT / "marrow_server.py"),
+                             "--host", "127.0.0.1", "--port", str(port),
+                             "--data", str(d / "data")],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        out, end = b"", time.time() + 5
+        while time.time() < end and b"agents:" not in out:
+            out += proc.stdout.read() or b""
+            time.sleep(0.1)
+        check("logs: the pairing link reaches a piped stdout while running",
+              b"/pair?token=" in out and b"agents:" in out)
+    finally:
+        proc.terminate()
+        proc.wait(5)
+
+
+pairing_line_in_logs()
+
 if failures:
     print(f"FAIL (pre-release): {failures} failures")
     sys.exit(1)

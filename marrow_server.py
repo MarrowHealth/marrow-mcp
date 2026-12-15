@@ -4597,9 +4597,11 @@ def main():
     base = (args.url or f"http://{lan_ip()}:{args.port}").rstrip("/")
     pairing = {"url": base, "token": app_token, "name": "Self-hosted server"}
 
-    print(f"Marrow self-hosted server on {args.host}:{args.port}")
-    print(f"  pair:   {base}/pair?token={app_token}")
-    print(f"  agents: {base}/mcp   (Authorization: Bearer {mcp_token})")
+    # Flushed: under Docker, systemd or nohup stdout is not a terminal,
+    # and a buffered pairing link never reached the log.
+    print(f"Marrow self-hosted server on {args.host}:{args.port}", flush=True)
+    print(f"  pair:   {base}/pair?token={app_token}", flush=True)
+    print(f"  agents: {base}/mcp   (Authorization: Bearer {mcp_token})", flush=True)
     ThreadingHTTPServer((args.host, args.port),
                         make_handler(mirror, app_token, mcp_token, pairing,
                                      ReadLog(data / ".mcp-reads.json"))).serve_forever()
