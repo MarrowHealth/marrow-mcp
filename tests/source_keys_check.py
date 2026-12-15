@@ -30,12 +30,15 @@ def check(name, ok):
 # One real key per source of the app's DirectSources.dailyKeys (1.7.8).
 KEYS = ["intervals_ctl", "concept2_meters", "polar_sleep_score", "wahoo_kj",
         "suunto_recovery", "garmin_body_battery", "nightscout_glucose_mean",
-        "nightscout_carbs", "runalyze_vo2max", "tredict_fitness"]
+        "nightscout_carbs", "runalyze_vo2max", "tredict_fitness",
+        # Built in app 1.8 behind a flag (FlaggedSourcesData).
+        "coros_hrv", "ridewithgps_km", "fatsecret_kcal", "tanita_body_fat"]
 for key in KEYS:
     check(f"{key} is a source key", ms.is_source_key(key))
     check(f"{key} has a brand", bool(ms.source_brand(key)))
 check("Nightscout is named", ms.source_brand("nightscout_glucose_mean") == "Nightscout")
 check("Apple Health's own keys are not source keys", not ms.is_source_key("step_count"))
+check("Ride with GPS is named", ms.source_brand("ridewithgps_km") == "Ride with GPS")
 check("a key with capitals is refused", not ms.is_source_key("nightscout_Glucose"))
 
 if failures:

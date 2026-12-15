@@ -504,8 +504,13 @@ def _same_amount(a, b):
 # listed here their day values were stored and no tool could name them.
 SOURCE_BRANDS = {"intervals_": "Intervals.icu", "concept2_": "Concept2",
                  "polar_": "Polar", "wahoo_": "Wahoo", "suunto_": "Suunto", "garmin_": "Garmin",
-                 "nightscout_": "Nightscout", "runalyze_": "Runalyze", "tredict_": "Tredict"}
-SOURCE_KEY_RE = re.compile(r"^(intervals|concept2|polar|wahoo|suunto|garmin|nightscout|runalyze|tredict)"
+                 "nightscout_": "Nightscout", "runalyze_": "Runalyze", "tredict_": "Tredict",
+                 "coros_": "COROS", "ridewithgps_": "Ride with GPS",
+                 "fatsecret_": "FatSecret", "tanita_": "Tanita"}
+# COROS, Ride with GPS, FatSecret and Tanita are built in app 1.8 and not
+# yet turned on there. Listed now so a phone that sends them is read the
+# day it does, not after another release of this server.
+SOURCE_KEY_RE = re.compile(r"^(" + "|".join(p[:-1] for p in SOURCE_BRANDS) + r")"
                            r"_[a-z0-9_]{1,48}$")
 # Garmin's terms: an answer that uses its data ends with this sentence (the
 # app's GarminData.aiLine, the same words on the phone's own MCP server).
