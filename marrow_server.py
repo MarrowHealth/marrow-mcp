@@ -4550,8 +4550,33 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
     return Handler
 
 
-def main():
+def private_data_dir(path):
+    """The data folder, made and kept owner-only. It holds the mirror (a
+    copy of someone's health record), the raw pushes and both tokens, so
+    nothing in it is for other accounts on the machine. Files made from
+    here on are owner-only too (umask), and the ones an older version
+    left readable by others are tightened."""
+    os.umask(0o077)
+    data = Path(path).resolve()
+    data.mkdir(parents=True, exist_ok=True)
+    for p in [data, *data.glob("mirror.sqlite*"), data / "staging",
+              *data.glob("staging/*.jsonl"), data / ".mcp-reads.json"]:
+        try:
+            if p.exists() and p.stat().st_mode & 0o077:
+                p.chmod(0o700 if p.is_dir() else 0o600)
+        except OSError:
+            pass
+    return data
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", default=os.environ.get("MARROW_HOST") or "0.0.0.0",
+                    help="address to listen on (default the MARROW_HOST "
+                         "environment variable, else 0.0.0.0, every "
+                         "interface, so the phone can reach it). Use "
+                         "127.0.0.1 behind tailscale serve or a reverse "
+                         "proxy on the same machine")
     ap.add_argument("--port", type=int, default=8800)
     ap.add_argument("--data", default="./data",
                     help="data directory (mirror + tokens)")
@@ -4560,20 +4585,22 @@ def main():
                          "MARROW_URL environment variable, else "
                          "http://<lan-ip>:<port>). In Docker set it: the "
                          "container only sees its own inner address")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
 
-    data = Path(args.data).resolve()
-    data.mkdir(parents=True, exist_ok=True)
+
+def main():
+    args = parse_args()
+    data = private_data_dir(args.data)
     app_token = load_token(data / ".app-token")
     mcp_token = load_token(data / ".mcp-token")
     mirror = Mirror(data)
     base = (args.url or f"http://{lan_ip()}:{args.port}").rstrip("/")
     pairing = {"url": base, "token": app_token, "name": "Self-hosted server"}
 
-    print(f"Marrow self-hosted server on 0.0.0.0:{args.port}")
+    print(f"Marrow self-hosted server on {args.host}:{args.port}")
     print(f"  pair:   {base}/pair?token={app_token}")
     print(f"  agents: {base}/mcp   (Authorization: Bearer {mcp_token})")
-    ThreadingHTTPServer(("0.0.0.0", args.port),
+    ThreadingHTTPServer((args.host, args.port),
                         make_handler(mirror, app_token, mcp_token, pairing,
                                      ReadLog(data / ".mcp-reads.json"))).serve_forever()
 

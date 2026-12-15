@@ -143,6 +143,49 @@ def finite_and_days():
 
 finite_and_days()
 
+def startup():
+    base = Path(tempfile.mkdtemp())
+    old = base / "data"
+    old.mkdir(mode=0o755)
+    (old / "mirror.sqlite").write_text("")
+    (old / "staging").mkdir(mode=0o755)
+    (old / "staging" / "2026-12-01.jsonl").write_text("{}")
+    for f in (old / "mirror.sqlite", old / "staging" / "2026-12-01.jsonl"):
+        os.chmod(f, 0o644)
+    os.chmod(old, 0o755)
+    keep = os.umask(0o022)
+    try:
+        data = ms.private_data_dir(old)
+        mode = lambda p: stat.S_IMODE(p.stat().st_mode)  # noqa: E731
+        check("data: the folder is owner-only", mode(data) == 0o700)
+        check("data: an older mirror readable by others is tightened",
+              mode(data / "mirror.sqlite") == 0o600
+              and mode(data / "staging") == 0o700
+              and mode(data / "staging" / "2026-12-01.jsonl") == 0o600)
+        ms.Mirror(data)
+        new = data / "staging" / "2026-12-02.jsonl"
+        new.write_text("{}")
+        check("data: a file made after start is owner-only", mode(new) == 0o600)
+        fresh = ms.private_data_dir(base / "fresh" / "data")
+        check("data: a new folder is made owner-only", mode(fresh) == 0o700)
+    finally:
+        os.umask(keep)
+    env = os.environ.pop("MARROW_HOST", None)
+    try:
+        check("host: every interface by default, so the phone can reach it",
+              ms.parse_args([]).host == "0.0.0.0")
+        check("host: --host 127.0.0.1 listens on loopback only",
+              ms.parse_args(["--host", "127.0.0.1"]).host == "127.0.0.1")
+        os.environ["MARROW_HOST"] = "127.0.0.1"
+        check("host: MARROW_HOST sets it too", ms.parse_args([]).host == "127.0.0.1")
+    finally:
+        os.environ.pop("MARROW_HOST", None)
+        if env is not None:
+            os.environ["MARROW_HOST"] = env
+
+
+startup()
+
 if failures:
     print(f"FAIL (pre-release): {failures} failures")
     sys.exit(1)
