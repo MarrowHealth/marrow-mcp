@@ -215,6 +215,25 @@ def pairing_line_in_logs():
 
 pairing_line_in_logs()
 
+def pair_page():
+    page = ms.pair_page({"url": "http://x/</pre><script>alert(1)</script>",
+                         "token": "t", "name": "n"}).decode()
+    check("pair: the pairing JSON is escaped in the page",
+          "<script>" not in page and "&lt;script&gt;" in page)
+    check("pair: the page names the app 1.8 path",
+          "AI &amp; Exports" in page and "Pair a server" in page)
+    c = HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("GET", "/pair?token=" + APP)
+    r = c.getresponse()
+    r.read()
+    c.close()
+    check("pair: the page is not cached and sends no referrer",
+          r.status == 200 and r.getheader("Cache-Control") == "no-store"
+          and r.getheader("Referrer-Policy") == "no-referrer")
+
+
+pair_page()
+
 if failures:
     print(f"FAIL (pre-release): {failures} failures")
     sys.exit(1)

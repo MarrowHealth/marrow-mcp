@@ -7,7 +7,8 @@ Pi, NAS, home server, old laptop):
     python3 marrow_server.py                # prints the pairing QR page URL
     python3 marrow_server.py --port 8800 --data ./data
 
-Then in Marrow on your phone: Connects → AI → Server MCP → Pair a server → scan.
+Then in Marrow on your phone: Connects → AI & Exports → Your own server →
+Pair a server → scan (Marrow 1.8. Before it: Connects → AI → Server MCP).
 
 What it does:
   - receives Marrow's background pushes (phone app can stay closed),
@@ -41,6 +42,7 @@ Bearer <mcp token>. Two separate tokens, both auto-generated in --data):
 import argparse
 import hashlib
 import hmac
+import html
 import json
 import math
 import os
@@ -433,8 +435,8 @@ WB_INBOX_PAGE = 50
 WB_MAX_IDS = 20            # ids in one delete_entry or undo_entry call
 WB_SAMPLE_GRACE_S = 600    # applied, the sample's push not here yet: still known
 WB_DISABLED = ("Adding entries is turned off. In Marrow, open Connects, "
-               "then AI, open this AI and turn on Allow AI write. "
-               "Needs Marrow 1.3.4 or later.")
+               "then AI & Exports, open this connection and turn on "
+               "Allow AI write. Needs Marrow 1.3.4 or later.")
 WB_UPDATE = ("The version of Marrow on the phone cannot do that yet. Update "
              "Marrow, open it once, and try again.")
 WB_QUEUE_FULL = ("Too many entries are waiting for the phone. Open Marrow so "
@@ -2832,7 +2834,7 @@ PROMPT_TEXT = {
         "the text says otherwise. If a quantity is unclear, make a reasonable "
         "estimate and say so. Afterwards, confirm in one line what was "
         "logged. If write-back is turned off in the app, say how to turn it "
-        "on (Marrow, Connects, AI, Allow AI write)."),
+        "on (Marrow, Connects, AI & Exports, this connection, Allow AI write)."),
 }
 
 # Resources: the context an AI should have before it is asked anything.
@@ -4180,6 +4182,7 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
 
 def pair_page(pairing):
     info = json.dumps(pairing)
+    shown = html.escape(info)
     try:
         import segno
         import base64
@@ -4194,10 +4197,10 @@ def pair_page(pairing):
 <title>Pair Marrow</title>
 <body style="font-family:-apple-system,sans-serif;max-width:32em;margin:3em auto">
 <h2>Pair Marrow with this server</h2>
-<p>On your iPhone: <b>Marrow → Connects → AI → Server MCP → Pair a server</b>, then scan:</p>
+<p>On your phone: <b>Marrow → Connects → AI &amp; Exports → Your own server → Pair a server</b>, then scan:</p>
 {qr}
 <p style="color:#666">Manual fallback, pairing JSON:</p>
-<pre style="background:#f4f4f2;padding:1em;overflow:auto">{info}</pre>
+<pre style="background:#f4f4f2;padding:1em;overflow:auto">{shown}</pre>
 </body>""".encode()
 
 
@@ -4367,6 +4370,13 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                 body = pair_page(pairing)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                # The page and its address carry the phone's token: kept
+                # out of caches and never sent on as a referrer.
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; img-src data:; style-src 'unsafe-inline'")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

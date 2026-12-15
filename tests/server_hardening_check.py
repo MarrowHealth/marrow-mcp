@@ -12,6 +12,7 @@ used to drop the connection.
 import http.client
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -313,9 +314,10 @@ def handler(tmp):
 
     page = ms.pair_page({"url": "http://x", "token": app, "name": "t"}).decode()
     check("words: the pairing page names the tab the app has",
-          "Connects" in page and "Pair a server" in page and "Export" not in page)
-    check("words: how to turn writing on names Connects, not Export",
-          "Connects" in ms.WB_DISABLED and "Export" not in ms.WB_DISABLED)
+          "Connects" in page and "Pair a server" in page
+          and re.search(r"Export(?!s)", page) is None)
+    check("words: how to turn writing on names Connects, not the old Export tab",
+          "Connects" in ms.WB_DISABLED and re.search(r"Export(?!s)", ms.WB_DISABLED) is None)
 
     old = os.environ.get("MARROW_URL")
     os.environ["MARROW_URL"] = "http://192.168.1.20:8800/"
