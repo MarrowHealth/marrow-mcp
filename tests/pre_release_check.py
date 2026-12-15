@@ -3,10 +3,15 @@
 
     python3 tests/pre_release_check.py
 """
+import json
 import os
+import socket
 import stat
 import sys
 import tempfile
+import threading
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +51,54 @@ def tokens():
 
 
 tokens()
+
+
+def serve():
+    d = Path(tempfile.mkdtemp())
+    app, mcp = ms.load_token(d / ".app-token"), ms.load_token(d / ".mcp-token")
+    mirror = ms.Mirror(d)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ms.make_handler(
+        mirror, app, mcp, {"url": "http://127.0.0.1", "token": app, "name": "t"}))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1], app, mcp, mirror
+
+
+SRV, PORT, APP, MCP, MIRROR = serve()
+
+
+def post(path, body, headers):
+    c = HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("POST", path, body=body if isinstance(body, (str, bytes)) else json.dumps(body),
+              headers=headers)
+    r = c.getresponse()
+    out = r.read()
+    c.close()
+    return r.status, out
+
+
+def body_after_auth():
+    for path in ("/ingest", "/mcp"):
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.settimeout(3)
+        s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\n"
+                  "Content-Length: 30000000\r\n\r\n".encode())
+        try:
+            head = s.recv(100)
+        except socket.timeout:
+            head = b""
+        s.close()
+        check(f"auth first: {path} answers 401 without waiting for the body",
+              head.startswith(b"HTTP/1.1 401"))
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    check("auth first: a lower-case bearer scheme is accepted",
+          post("/mcp", ping, {"Authorization": "bearer " + MCP})[0] == 200)
+    check("auth first: a wrong token is still refused",
+          post("/mcp", ping, {"Authorization": "Bearer x" + MCP})[0] == 401)
+    check("auth first: the phone's push still lands",
+          post("/ping", "{}", {"X-HealthBridge-Token": APP})[0] == 200)
+
+
+body_after_auth()
 
 if failures:
     print(f"FAIL (pre-release): {failures} failures")

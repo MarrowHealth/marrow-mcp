@@ -4303,8 +4303,9 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
             return same_secret(supplied, app_token)
 
         def _mcp_authed(self):
-            return same_secret(self.headers.get("Authorization", ""),
-                               f"Bearer {mcp_token}")
+            # The scheme is case-insensitive (RFC 9110), the token is not.
+            scheme, _, supplied = (self.headers.get("Authorization") or "").strip().partition(" ")
+            return scheme.lower() == "bearer" and same_secret(supplied.strip(), mcp_token)
 
         def _no_stream(self):
             # MCP clients GET /mcp after initialize to ask for a server
@@ -4381,20 +4382,27 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                 self.close_connection = True
                 return self._json(400, {"error": "bad length"})
             if length <= 0 or length > MAX_BODY:
+                self.close_connection = True
                 return self._json(411 if length <= 0 else 413,
                                   {"error": "bad length"})
+            # The token first, the body after: a caller without one never
+            # gets this server to take in up to MAX_BODY. Its body stays
+            # unread, so the connection closes with the answer.
+            authed = (self._mcp_authed() if path == "/mcp"
+                      else self._app_authed())
+            if not authed:
+                self.close_connection = True
+                return self._json(401, {"error": "bad bearer token"
+                                        if path == "/mcp"
+                                        else "bad or missing token"})
             raw = self.rfile.read(length)
 
             if path == "/mcp":
-                if not self._mcp_authed():
-                    return self._json(401, {"error": "bad bearer token"})
                 raw = self._decoded(raw)
                 if raw is None:
                     return
                 return self.mcp(raw)
 
-            if not self._app_authed():
-                return self._json(401, {"error": "bad or missing token"})
             raw = self._decoded(raw)
             if raw is None:
                 return
