@@ -504,11 +504,24 @@ def source_brand(key):
 
 
 def load_token(path):
+    """The token kept in `path`, made on first run. Created owner-only
+    from the start (no moment where another account can read it), and
+    an empty or blank file gets a new token: an empty token would match
+    a request that sends none."""
     if path.exists():
-        return path.read_text().strip()
+        tok = path.read_text().strip()
+        if tok:
+            try:
+                if path.stat().st_mode & 0o077:
+                    path.chmod(0o600)
+            except OSError:
+                pass
+            return tok
+        path.unlink()
     tok = secrets.token_urlsafe(24)
-    path.write_text(tok)
-    path.chmod(0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(tok)
     return tok
 
 
@@ -4176,6 +4189,8 @@ def same_secret(supplied, expected):
     """Constant-time comparison that takes any header value. compare_digest
     on two str raises TypeError when one holds a non-ASCII character, which
     dropped the connection with a traceback instead of answering 401."""
+    if not expected:
+        return False
     return hmac.compare_digest(str(supplied).encode("utf-8", "replace"),
                                str(expected).encode("utf-8", "replace"))
 
