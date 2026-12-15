@@ -52,12 +52,20 @@ the mirror current with the app closed. The app pairs over plain http only on
 your own networks (a private or tailnet IPv4 address, a `.local` or `.ts.net`
 name, a short LAN name). A public address needs https (`--url https://...`).
 
-### Upgrading to 0.3.0
+### Upgrading
 
-Stop the old server and start the new one on the same `--data` directory.
-An existing `mirror.sqlite` gains the new columns on first start, and the
-tokens in `--data` carry over, so the phone stays paired. Sets logged by
-Marrow 1.4 carry a `set_type` (work,
+Stop the old server and start the new one on the same `--data` directory
+with the same command line. The tokens in `--data` carry over, so the phone
+stays paired and agents keep their token.
+
+From 0.4.5 the server makes `--data` owner-only on start (the folder 0700,
+the mirror, raw pushes and token files 0600). The account that runs the
+server keeps full access. Under Docker the bind-mounted `./data` on the host
+ends up readable by root only, so read it with `sudo` or through the
+container.
+
+Upgrading from before 0.3.0: an existing `mirror.sqlite` gains the new
+columns on first start. Sets logged by Marrow 1.4 carry a `set_type` (work,
 warmup, failure or drop). Warm-ups are still listed but no longer count toward
 volume or records, and rows mirrored before the upgrade read as work sets.
 
@@ -208,10 +216,10 @@ server with `--host 127.0.0.1` so the plain http port stays off the LAN.
 This server is one of the doors on Marrow's Connects tab, and you do not need it
 to give agents access:
 
-1. **Local MCP.** Marrow runs an MCP server on the iPhone itself at
+1. **This phone** (Local MCP before Marrow 1.8). Marrow runs an MCP server on the iPhone itself at
    `http://<phone-ip>:21212/mcp`, answering while the app is running. Seven of
    the raw reads above, zero extra hardware.
-2. **Server MCP.** This package: an always-on mirror on your own box.
+2. **Your own server** (Server MCP before Marrow 1.8). This package: an always-on mirror on your own box.
 3. **Automated.** Scheduled pushes to any URL (Home Assistant, n8n, your own
    endpoint).
 4. **Manual.** CSV, JSON and GPX files out of the share sheet.
@@ -233,8 +241,8 @@ it reaches the phone with a push, so an entry lands in seconds.
   device is authenticated before the bearer token is ever presented.
 - The server listens on every interface by default so the phone can reach
   it. Behind `tailscale serve` or a reverse proxy on the same machine, start
-  it with `--host 127.0.0.1` (or `MARROW_HOST=127.0.0.1`) so only the proxy
-  can reach it, and with `--url` set to the proxy's https address so the
+  it with `--host 127.0.0.1` (or `--bind 127.0.0.1`, or
+  `MARROW_HOST=127.0.0.1`) so only the proxy can reach it, and with `--url` set to the proxy's https address so the
   phone pairs through it.
 - Two separate tokens live in `--data`: `.app-token` for the phone's pushes and
   `.mcp-token` for agents. Rotating one does not disturb the other. To rotate

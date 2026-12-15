@@ -6,7 +6,8 @@ like `http://192.168.1.20:21212/mcp` is refused. So:
 
 - The mirror behind HTTPS (`tailscale serve`, Caddy, Cloudflare Tunnel):
   point OpenClaw at it directly.
-- The phone's Local MCP, or a mirror on plain http: go through the
+- The phone's own server (This phone, called Local MCP before Marrow 1.8),
+  or a mirror on plain http: go through the
   `mcp-remote` bridge, which runs on the OpenClaw machine and carries the
   header.
 
