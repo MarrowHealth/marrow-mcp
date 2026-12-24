@@ -21,6 +21,21 @@ for where in (ROOT / "server" / "selfhost", ROOT):
         sys.path.insert(0, str(where))
 import marrow_server as ms  # noqa: E402
 
+if __name__ == "__main__":
+    import subprocess
+    subprocess.run([sys.executable, str(ROOT / "tests/rc608_mcp.py")], check=True)
+    from pairing_check import check as check_pairing
+    check_pairing()
+    for name in ("test_launch.py", "test_metric_values.py", "test_dialogue.py", "test_continuity.py",
+                 "release_046_check.py", "path_help_check.py"):
+        subprocess.run([sys.executable, str(ROOT / "tests" / name)], check=True)
+    subprocess.run(["node", str(ROOT / "tests/recipes_check.js")], check=True)
+    from webhook_receipts_check import check as check_receipts
+    check_receipts()
+    from connection_integrity_check import check as check_connections
+    with tempfile.TemporaryDirectory() as folder:
+        check_connections(folder)
+
 failures = 0
 
 

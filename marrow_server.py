@@ -7,8 +7,11 @@ Pi, NAS, home server, old laptop):
     python3 marrow_server.py                # prints the pairing QR page URL
     python3 marrow_server.py --port 8800 --data ./data
 
-Then in Marrow on your phone: Connects → AI & Exports → Self-hosted → Your own server →
-Pair a server → scan (Marrow 1.8. Before it: Connects → AI → Server MCP).
+Then in Marrow on your phone (1.8.2): Connects → AI on iPhone, Connects →
+AI & Exports on Android, then Self-hosted → Your own server → Pair a server →
+scan. iPhone 1.8 and 1.8.1: Connects → AI & Exports. Before 1.8: Connects → AI
+→ Server MCP. Check write access under Writes to Apple Health
+(iPhone) or Writes to Health Connect (Android) on the connection.
 
 What it does:
   - receives Marrow's background pushes (phone app can stay closed),
@@ -44,6 +47,8 @@ import hashlib
 import hmac
 import html
 import json
+from bisect import bisect_left
+from collections import defaultdict
 import math
 import os
 import re
@@ -59,7 +64,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.5"
+__version__ = "0.4.6"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
@@ -99,6 +104,13 @@ STAGEMAP = {
 # symptoms and mood tools read by Apple type, so without this the rows were
 # counted as unknown and dropped. Generated from HealthTypes.categoryExtras.
 CATEGORY_TYPES = {
+    "walking_steadiness_event": "HKCategoryTypeIdentifierAppleWalkingSteadinessEvent",
+    "sleep_apnea_event": "HKCategoryTypeIdentifierSleepApneaEvent",
+    "bleeding_after_pregnancy": "HKCategoryTypeIdentifierBleedingAfterPregnancy",
+    "bleeding_during_pregnancy": "HKCategoryTypeIdentifierBleedingDuringPregnancy",
+    "hypertension_event": "HKCategoryTypeIdentifierHypertensionEvent",
+    "menopausal_state": "HKCategoryTypeIdentifierMenopausalState",
+    "bleeding_after_menopause": "HKCategoryTypeIdentifierBleedingAfterMenopause",
     "symptom_headache": "HKCategoryTypeIdentifierHeadache",
     "symptom_fatigue": "HKCategoryTypeIdentifierFatigue",
     "symptom_nausea": "HKCategoryTypeIdentifierNausea",
@@ -177,6 +189,19 @@ STREAM_TYPES = {
 # their day totals were re-added from raw samples instead of read from the
 # phone. From HealthTypes.swift, held to it by tests/mirror_edits_check.py.
 APP_KEYS = {
+    "af_burden": "HKQuantityTypeIdentifierAtrialFibrillationBurden",
+    "nike_fuel": "HKQuantityTypeIdentifierNikeFuel",
+    "breathing_disturbances": "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances",
+    "rowing_distance": "HKQuantityTypeIdentifierDistanceRowing",
+    "skating_distance": "HKQuantityTypeIdentifierDistanceSkatingSports",
+    "paddle_distance": "HKQuantityTypeIdentifierDistancePaddleSports",
+    "skiing_distance": "HKQuantityTypeIdentifierDistanceCrossCountrySkiing",
+    "rowing_speed": "HKQuantityTypeIdentifierRowingSpeed",
+    "paddle_speed": "HKQuantityTypeIdentifierPaddleSportsSpeed",
+    "skiing_speed": "HKQuantityTypeIdentifierCrossCountrySkiingSpeed",
+    "workout_effort": "HKQuantityTypeIdentifierWorkoutEffortScore",
+    "estimated_workout_effort": "HKQuantityTypeIdentifierEstimatedWorkoutEffortScore",
+    "hip_circumference": "HKQuantityTypeIdentifierHipCircumference",
     "cardio_recovery": "HKQuantityTypeIdentifierHeartRateRecoveryOneMinute",
     "six_minute_walk": "HKQuantityTypeIdentifierSixMinuteWalkTestDistance",
     "stair_speed_up": "HKQuantityTypeIdentifierStairAscentSpeed",
@@ -222,6 +247,7 @@ DIET_MATCH_S = 2.0   # a sample and its diary row: this close in time
 # metric_samples said 0.97. Every read is percent now, days and samples.
 # The app's HealthMetrics.percentKeys, held to it by mirror_edits_check.py.
 PERCENT_TYPES = frozenset((
+    "HKQuantityTypeIdentifierAtrialFibrillationBurden",
     "HKQuantityTypeIdentifierOxygenSaturation",
     "HKQuantityTypeIdentifierWalkingAsymmetryPercentage",
     "HKQuantityTypeIdentifierWalkingDoubleSupportPercentage",
@@ -327,10 +353,72 @@ CREATE TABLE IF NOT EXISTS ingest_log (
 );
 """
 
-SUM_HINTS = ("StepCount", "Distance", "FlightsClimbed", "EnergyBurned",
-             "ExerciseTime", "StandTime", "MoveTime", "Dietary", "PushCount",
-             "SwimmingStrokeCount", "TimeInDaylight", "NumberOf",
-             "InhalerUsage", "InsulinDelivery")
+# Explicit quantities from HealthTypes. A walk test distance is a reading.
+CUMULATIVE_TYPES = {"HKQuantityTypeIdentifier" + name for name in (
+    "ActiveEnergyBurned",
+    "AppleExerciseTime",
+    "AppleMoveTime",
+    "AppleStandTime",
+    "BasalEnergyBurned",
+    "DietaryBiotin",
+    "DietaryCaffeine",
+    "DietaryCalcium",
+    "DietaryCarbohydrates",
+    "DietaryChloride",
+    "DietaryCholesterol",
+    "DietaryChromium",
+    "DietaryCopper",
+    "DietaryEnergyConsumed",
+    "DietaryFatMonounsaturated",
+    "DietaryFatPolyunsaturated",
+    "DietaryFatSaturated",
+    "DietaryFatTotal",
+    "DietaryFiber",
+    "DietaryFolate",
+    "DietaryIodine",
+    "DietaryIron",
+    "DietaryMagnesium",
+    "DietaryManganese",
+    "DietaryMolybdenum",
+    "DietaryNiacin",
+    "DietaryPantothenicAcid",
+    "DietaryPhosphorus",
+    "DietaryPotassium",
+    "DietaryProtein",
+    "DietaryRiboflavin",
+    "DietarySelenium",
+    "DietarySodium",
+    "DietarySugar",
+    "DietaryThiamin",
+    "DietaryVitaminA",
+    "DietaryVitaminB12",
+    "DietaryVitaminB6",
+    "DietaryVitaminC",
+    "DietaryVitaminD",
+    "DietaryVitaminE",
+    "DietaryVitaminK",
+    "DietaryWater",
+    "DietaryZinc",
+    "NikeFuel",
+    "DistanceRowing",
+    "DistanceSkatingSports",
+    "DistancePaddleSports",
+    "DistanceCrossCountrySkiing",
+    "DistanceCycling",
+    "DistanceDownhillSnowSports",
+    "DistanceSwimming",
+    "DistanceWalkingRunning",
+    "DistanceWheelchair",
+    "FlightsClimbed",
+    "InhalerUsage",
+    "InsulinDelivery",
+    "NumberOfAlcoholicBeverages",
+    "NumberOfTimesFallen",
+    "PushCount",
+    "StepCount",
+    "SwimmingStrokeCount",
+    "TimeInDaylight",
+)}
 
 
 # ---- write-back: an AI queues an entry, the phone applies it ----
@@ -435,8 +523,12 @@ WB_INBOX_PAGE = 50
 WB_MAX_IDS = 20            # ids in one delete_entry or undo_entry call
 WB_SAMPLE_GRACE_S = 600    # applied, the sample's push not here yet: still known
 WB_DISABLED = ("Adding entries is turned off. In Marrow, open Connects, "
-               "then AI & Exports, open this connection and turn on "
-               "Allow AI write. Needs Marrow 1.3.4 or later.")
+               "then AI (iPhone) or AI & Exports (Android, and iPhone 1.8 "
+               "and 1.8.1), open this connection and turn on Writes to "
+               "Apple Health (iPhone) or Writes to Health Connect "
+               "(Android). Earlier versions may say Allow AI write. Also "
+               "check that Marrow may write in the phone's health "
+               "permissions.")
 WB_UPDATE = ("The version of Marrow on the phone cannot do that yet. Update "
              "Marrow, open it once, and try again.")
 WB_QUEUE_FULL = ("Too many entries are waiting for the phone. Open Marrow so "
@@ -467,6 +559,148 @@ def app_keys(apple_type):
     for table in (APP_KEYS, CATEGORY_TYPES, STREAM_TYPES):
         keys.update(k for k, t in table.items() if t == apple_type)
     return keys
+
+
+# This file also ships as a standalone server. Keep the activity rule
+# identical to daily.py and DailyMath.largerAmount on the phone.
+_THIRD_PARTY = ("strava", "nike", "runkeeper", "mapmyrun", "fitbit", "garmin",
+                "myfitnesspal", "peloton", "zwift", "komoot", "adidas")
+
+
+def _rank(source_name):
+    s = (source_name or "").lower()
+    if "watch" in s:
+        return 0
+    if any(k in s for k in _THIRD_PARTY):
+        return 2
+    return 1
+
+
+# What two devices measure of the same movement, each on its own: the larger
+# amount counts (larger_amount). Everything else keeps the priority rule
+# (samples_by_day): resting energy is an estimate, food and water are logged
+# by hand, and minutes and points are no amounts of movement.
+def counts_larger(hk_type):
+    return (("Distance" in hk_type and not hk_type.endswith("SixMinuteWalkTestDistance"))
+            or hk_type.endswith(("StepCount", "FlightsClimbed", "ActiveEnergyBurned")))
+
+
+SHORT = 15 * 60       # a record up to this long says when it happened
+STRETCH_GAP = 5 * 60  # a source's records this close are one stretch
+STRETCH = 60 * 60     # a stretch is compared for at most this long
+
+
+def larger_amount(records):
+    """One day's total from records (source, start, end, value), in seconds.
+
+    Over time two sources both cover, the larger amount counts, never the
+    sum, and no source is dropped because another wrote more records.
+
+    1. Records up to 15 minutes. The sources go in the old order (most
+       records, device class, name). One that touches nothing counted from
+       the sources before counts whole. The others are compared a stretch at
+       a time, and a stretch adds only what it has beyond the counted records
+       it touches. Each of those is set against a source once, and whole: a
+       chunk that began before the walk did holds the walk's steps all the
+       same, and sharing it out by time would count them twice. Stretches and
+       not single records, or two devices that differ by a little either way
+       would add up the higher of every minute.
+    2. Longer records, the shortest first. Each adds what it has beyond the
+       records of other sources already counted in its time, one that
+       reaches out of it by its share.
+
+    A record without length keeps the old rule: inside counted time it is
+    dropped. One source gives its plain sum. Whole numbers give a whole
+    number. The order the records come in does not matter.
+
+    The Swift port is DailyMath.largerAmount. The cases both must pass:
+    ios/CoreTests/source_rule_cases.json."""
+    records = sorted(records, key=lambda r: (r[1], r[2], r[3], r[0]))
+    counts = defaultdict(int)
+    for r in records:
+        counts[r[0]] += 1
+    if len(counts) < 2:
+        return sum(r[3] for r in records)
+    order = sorted(counts, key=lambda s: (-counts[s], _rank(s), s))
+
+    counted = []   # (start, end, amount, source), by start
+    total = 0.0
+    for source in order:
+        starts = [c[0] for c in counted]
+        left = [c[2] for c in counted]
+        copies = defaultdict(int)
+        for start, end, amount, _ in counted:
+            if start == end:
+                copies[(start, amount)] += 1
+
+        def touched(start, end):
+            i = bisect_left(starts, start - SHORT)
+            out = []
+            while i < len(counted) and starts[i] < end:
+                if counted[i][1] > start:
+                    out.append(i)
+                i += 1
+            return out
+
+        added, stretch, reach = [], [], 0.0
+
+        def close():
+            amount = more = sum(r[3] for r in stretch)
+            if more <= 0:
+                return
+            for i in touched(stretch[0][1], reach):
+                take = min(left[i], more)
+                left[i] -= take
+                more -= take
+            if more > 0:
+                added.extend((r[1], r[2], r[3] * more / amount, source) for r in stretch)
+
+        for r in records:
+            if r[0] != source or r[2] - r[1] > SHORT:
+                continue
+            if r[1] == r[2] and copies[(r[1], r[3])]:
+                copies[(r[1], r[3])] -= 1
+                continue
+            if not touched(r[1], r[2]):
+                added.append((r[1], r[2], r[3], source))
+            elif r[2] > r[1]:
+                if stretch and (r[1] - reach > STRETCH_GAP or r[2] - stretch[0][1] > STRETCH):
+                    close()
+                    stretch = []
+                reach = max(reach, r[2]) if stretch else r[2]
+                stretch.append(r)
+        if stretch:
+            close()
+        total += sum(a[2] for a in added)
+        counted = sorted(counted + added)
+
+    place = {s: i for i, s in enumerate(order)}
+    for r in sorted((r for r in records if r[2] - r[1] > SHORT),
+                    key=lambda r: (r[2] - r[1], place[r[0]], r[1], r[3])):
+        source, start, end, more = r
+        for s, e, amount, other in counted:
+            if other != source and s < end and e > start:
+                more -= amount * ((min(e, end) - max(s, start)) / (e - s) if e > s else 1)
+        if more > 0:
+            total += more
+            counted.append((start, end, more, source))
+    if all(r[3] == int(r[3]) for r in records):
+        total = float(int(total + 0.5))
+    return total
+
+
+def activity_totals(rows):
+    """Stream by day. Keep only the current day's intervals in memory."""
+    day, parts = None, []
+    for key, source, start, end, amount in rows:
+        if day != key:
+            if parts:
+                yield day, larger_amount(parts)
+            day, parts = key, []
+        if amount is not None and math.isfinite(amount):
+            parts.append((source or "", start, end, amount))
+    if parts:
+        yield day, larger_amount(parts)
 
 
 def _epoch(stamp):
@@ -529,6 +763,35 @@ def source_brand(key):
     return next((b for p, b in SOURCE_BRANDS.items() if str(key).startswith(p)), None)
 
 
+# Transform only outgoing AI fields. Grouping, edits and overlap still use
+# the original source identity. Never echo arbitrary user-defined device names.
+_AI_SOURCES = {s.lower(): s for s in (
+        "Marrow", "Apple Health", "Health", "Health Connect", "Samsung Health",
+        "Google Fit", "Fitbit", "Strava", "Oura", "WHOOP",
+        "Peloton", "Zwift", "Nike Run Club", "Runkeeper", "MapMyRun",
+        "Komoot", "adidas Running", "Intervals.icu", "Concept2", "Polar",
+        "Wahoo", "Suunto", "Nightscout", "Runalyze", "Tredict",
+        "COROS", "Ride with GPS", "FatSecret", "Tanita", "Other app",
+        "Watch", "Phone", "Android")}
+_AI_DEVICES = (
+        "Garmin", "Apple Watch", "Galaxy Watch", "Pixel Watch", "iPhone",
+        "iPad")
+
+
+def ai_source_label(value):
+    if not value:
+        return value
+    if isinstance(value, str):
+        value = re.sub(r" #[0-9a-f]{32}$", "", value)
+    if isinstance(value, str) and re.fullmatch(r"Garmin (?:Forerunner|Edge|Instinct|Venu|[Vv][ií]voactive|[Ff][eē]nix|Enduro|Epix) [0-9]{1,4}[SsXx]?(?: (?:Plus|Pro|Solar|Music|LTE|Sapphire|AMOLED)){0,2}", value, flags=re.IGNORECASE | re.ASCII):
+        return value
+    name = str(value).strip().lower()
+    for label in _AI_DEVICES:
+        if label.lower() in name:
+            return label
+    return _AI_SOURCES.get(name, "Other app")
+
+
 def load_token(path):
     """The token kept in `path`, made on first run. Created owner-only
     from the start (no moment where another account can read it), and
@@ -560,6 +823,54 @@ def lan_ip():
         return "127.0.0.1"
     finally:
         s.close()
+
+
+def event_offset(value, fallback):
+    """Old clients only send the batch offset. Ignore malformed overrides."""
+    return value if type(value) is int and -50400 <= value <= 50400 else fallback
+
+
+def _instant_us(iso):
+    utc = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+    delta = utc - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+
+
+def event_times(cur, workout, uid, sample, offset, start, end):
+    """An older sender knows one batch zone. Preserve a more precise
+    zone only for the same UUID and instant, independently at each end."""
+    a = event_offset(sample.get("tz_offset_seconds"), None)
+    b = event_offset(sample.get("end_tz_offset_seconds"), None)
+    # Most modern clients send both. Legacy lookups use the unique UUID index.
+    if a is None or b is None:
+        table = "workouts" if workout else "records"
+        previous = cur.execute(
+            "SELECT start_date,end_date,zoned_start_us,zoned_end_us FROM " + table +
+            " WHERE uuid=? AND (zoned_start_us IS NOT NULL OR zoned_end_us IS NOT NULL)",
+            (uid,)).fetchone()
+        if previous:
+            def retained(iso, stamp, formatted):
+                if stamp is None or stamp != _instant_us(iso) or not formatted:
+                    return None
+                # Stored dates use a space before %z and compact offsets.
+                # Older Python ISO parsers require the colon in the offset.
+                try:
+                    old = datetime.strptime(formatted, "%Y-%m-%d %H:%M:%S %z")
+                except (TypeError, ValueError):
+                    return None
+                delta = old.utcoffset()
+                if delta is not None and _instant_us(old.isoformat()) // 1000000 == stamp // 1000000:
+                    return int(delta.total_seconds())
+                return None
+            if a is None:
+                a = retained(start, previous[2], previous[0])
+            if b is None:
+                b = retained(end, previous[3], previous[1])
+    local_a = offset if a is None else a
+    start_s, day = local_strings(start, local_a)
+    end_s, _ = local_strings(end, local_a if b is None else b)
+    return (start_s, end_s, day, _instant_us(start) if a is not None else None,
+            _instant_us(end) if b is not None else None)
 
 
 def local_strings(iso_utc, offset_s):
@@ -606,6 +917,9 @@ class Mirror:
         # When a sample first arrived here (2026-12). Empty on rows from
         # before, which read as having arrived long ago.
         self._add_columns("records", {"seen": "REAL"})
+        # Null on older rows. Only an explicitly zoned instant gets a marker.
+        for table in ("records", "workouts"):
+            self._add_columns(table, {"zoned_start_us": "INTEGER", "zoned_end_us": "INTEGER"})
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_records_entry "
                           "ON records (entry_id) WHERE entry_id IS NOT NULL")
         self.conn.commit()
@@ -681,7 +995,7 @@ class Mirror:
             hk_type = STREAM_TYPES.get(stream) or CATEGORY_TYPES.get(stream) or hk_type
         try:
             native_scale = float(payload.get("native_scale") or 1)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             native_scale = 1.0
         try:
             offset = int(payload.get("tz_offset_seconds") or 0)
@@ -712,6 +1026,31 @@ class Mirror:
             if not DAY_RE.match(day) or not isinstance(entries, list):
                 raise ValueError("diary_day needs day (YYYY-MM-DD) and entries")
             cur = self.conn.cursor()
+            # Sequence numbers belong to an installation. Old clients without
+            # this optional identifier and new installs keep working after a reset.
+            sender, seq = payload.get("diary_sender"), payload.get("seq")
+            if (isinstance(sender, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", sender)
+                    and type(seq) is int and 0 < seq < 2**63):
+                key = "diary_seq:" + sender + ":" + day
+                last = cur.execute("SELECT v FROM wb_state WHERE k=?", (key,)).fetchone()
+                if last and int(last[0]) >= seq:
+                    return {"ok": True, "stream": stream, "added": 0, "deleted": 0,
+                            "ignored": len(entries)}
+                self._set_state(key, seq)
+            elif not sender and type(seq) is int and 0 < seq < 2**63:
+                # Old senders can restart at 1. Never suppress a new edit just
+                # because its number is smaller. Recognise an exact prior
+                # payload replayed behind a later mutation of the same day.
+                key = "diary_replay:" + day
+                previous = cur.execute("SELECT v FROM wb_state WHERE k=?", (key,)).fetchone()
+                recent = json.loads(previous[0]) if previous else []
+                raw = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+                fingerprint = [seq, hashlib.sha256(raw).hexdigest()]
+                if recent and seq < recent[-1][0] and fingerprint in recent:
+                    return {"ok": True, "stream": stream, "added": 0, "deleted": 0,
+                            "ignored": len(entries)}
+                if not recent or recent[-1] != fingerprint:
+                    self._set_state(key, json.dumps(recent[-7:] + [fingerprint]))
             cur.execute("DELETE FROM diary WHERE day=?", (day,))
             n = 0
             for e in entries:
@@ -832,7 +1171,8 @@ class Mirror:
             n = 0
             for day, v in days_map.items():
                 if (not DAY_RE.match(str(day)) or isinstance(v, bool)
-                        or not isinstance(v, (int, float)) or _finite(v) is None):
+                        or not isinstance(v, (int, float))
+                        or not -1.7976931348623157e308 <= v <= 1.7976931348623157e308):
                     continue
                 cur.execute(
                     "INSERT INTO daily_verified(type,day,value,unit) VALUES(?,?,?,?) "
@@ -914,6 +1254,9 @@ class Mirror:
 
         n_add = n_del = n_ignored = 0
         cur = self.conn.cursor()
+        # Keep the provenance check and the upsert in the same write transaction.
+        if not self.conn.in_transaction:
+            cur.execute("BEGIN IMMEDIATE")
         arrived = time.time()
         # An id this push both stores and deletes. The two lists carry no
         # order and no times, so the only reading in which both mean
@@ -935,8 +1278,8 @@ class Mirror:
                 n_ignored += 1
                 continue
             try:
-                start_s, day = local_strings(start, offset)
-                end_s, _ = local_strings(end, offset)
+                start_s, end_s, day, start_us, end_us = event_times(
+                    cur, stream == "workout", uuid, s, offset, start, end)
             except ValueError:
                 n_ignored += 1
                 continue
@@ -952,14 +1295,17 @@ class Mirror:
             if stream == "workout":
                 cur.execute("""
                     INSERT INTO workouts(uuid,activity_type,duration,duration_unit,
-                        source_name,device,start_date,end_date,day)
-                    VALUES(?,?,?,?,?,?,?,?,?)
+                        source_name,device,start_date,end_date,day,zoned_start_us,zoned_end_us)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(uuid) DO UPDATE SET duration=excluded.duration,
+                        activity_type=excluded.activity_type, duration_unit=excluded.duration_unit,
+                        source_name=excluded.source_name, device=excluded.device,
                         start_date=excluded.start_date, end_date=excluded.end_date,
-                        day=excluded.day
+                        day=excluded.day, zoned_start_us=excluded.zoned_start_us,
+                        zoned_end_us=excluded.zoned_end_us
                     """, (uuid,
                           "HKWorkoutActivityType" + str(s.get("stage") or "Workout"),
-                          _finite(value), unit, source, device, start_s, end_s, day))
+                          _finite(value), unit, source, device, start_s, end_s, day, start_us, end_us))
                 n_add += 1
                 stored.add(uuid)
                 continue
@@ -976,7 +1322,7 @@ class Mirror:
                 row_type = hk_type
                 try:
                     num = float(s.get("stage"))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     num = None
                 text_value = str(s.get("stage") or "")
             elif stream == "state_of_mind" and hk_type.startswith("HK"):
@@ -985,7 +1331,7 @@ class Mirror:
                 row_type = hk_type
                 try:
                     num = float(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     num = None
                 text_value = str(s.get("stage") or "")
             elif stream in KEYMAP:
@@ -993,7 +1339,7 @@ class Mirror:
                 row_type, scale = KEYMAP[stream]
                 try:
                     num = float(value) * scale
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     n_ignored += 1
                     continue
                 text_value = repr(num)
@@ -1005,7 +1351,7 @@ class Mirror:
                 row_type = hk_type
                 try:
                     num = float(value) * native_scale
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     n_ignored += 1
                     continue
                 text_value = repr(num)
@@ -1020,16 +1366,28 @@ class Mirror:
                 num = None           # a symptom or mood: keep the entry
             if row_type not in SAMPLE_TYPES:
                 entry = None
+            # Corrections do not necessarily include a matching tombstone.
+            # Invalidate both affected totals, but preserve a verified score
+            # on identical retries and on the initial history copy.
+            previous = cur.execute(
+                "SELECT type,day,source_name,start_date,end_date,num FROM records WHERE uuid=?",
+                (uuid,)).fetchone()
+            if previous and previous != (row_type, day, source, start_s, end_s, num):
+                touched.add(previous[:2])
+                touched.add((row_type, day))
             cur.execute("""
                 INSERT INTO records(uuid,type,source_name,device,unit,
-                    start_date,end_date,value,num,day,entry_id,seen)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    start_date,end_date,value,num,day,entry_id,seen,zoned_start_us,zoned_end_us)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(uuid) DO UPDATE SET num=excluded.num,
+                    type=excluded.type, unit=excluded.unit,
+                    source_name=excluded.source_name, device=excluded.device,
                     value=excluded.value, start_date=excluded.start_date,
                     end_date=excluded.end_date, day=excluded.day,
+                    zoned_start_us=excluded.zoned_start_us, zoned_end_us=excluded.zoned_end_us,
                     entry_id=COALESCE(excluded.entry_id, records.entry_id)
                 """, (uuid, row_type, source, device, unit,
-                      start_s, end_s, text_value, num, day, entry, arrived))
+                      start_s, end_s, text_value, num, day, entry, arrived, start_us, end_us))
             n_add += 1
             stored.add(uuid)
 
@@ -1121,12 +1479,12 @@ class Mirror:
             "INSERT INTO wb_state(k, v) VALUES(?, ?) "
             "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, str(value)))
 
-    def set_device(self, body):
+    def device_settings(self, body):
         """The phone's own word on write-back: whether an AI may add
         entries, which kinds this app version can apply, where a push goes
         and which timezone "today" is in."""
         kinds = body.get("kinds")
-        token = body.get("push_token")
+        token = body.get("push_token") if body.get("write_enabled") is True else None
         try:
             offset = int(body.get("tz_offset_seconds") or 0)
         except (TypeError, ValueError):
@@ -1153,6 +1511,10 @@ class Mirror:
             "tz_offset_seconds": max(-50400, min(offset, 50400)),
             "updated": time.time(),
         }
+        return d
+
+    def set_device(self, body):
+        d = self.device_settings(body)
         self._save_device(d)
         return d
 
@@ -1622,9 +1984,12 @@ class Mirror:
         key the app sends them by: its stream key or Apple's short name."""
         keys = app_keys(apple_type)
         marks = ",".join("?" * len(keys))
-        return dict(self.conn.execute(
+        # A mirror written before non-finite values were refused can hold
+        # Infinity here. Such a day falls back to its samples.
+        return {day: v for day, v in self.conn.execute(
             f"SELECT day, value FROM daily_verified WHERE type IN ({marks}) "
-            "AND day>=? AND day<=?", (*sorted(keys), floor, ceil)).fetchall())
+            "AND day>=? AND day<=?", (*sorted(keys), floor, ceil))
+            if isinstance(v, (int, float)) and math.isfinite(v)}
 
     def daily(self, apple_type, days, floor=None, ceil=None):
         floor, ceil = self._floor(days, floor), ceil or self.FAR
@@ -1636,13 +2001,29 @@ class Mirror:
             totals = {}
             for uuid, day, source, num in self.conn.execute(
                     "SELECT uuid, day, source_name, num FROM records "
-                    "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL",
+                    "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL AND num BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308",
                     (apple_type, floor, ceil)):
                 if uuid not in left:
                     per = totals.setdefault(day, {})
                     per[source] = per.get(source, 0) + num
             rows = sorted((day, max(per.values())) for day, per in totals.items())
-        elif any(h in apple_type for h in SUM_HINTS):
+        elif apple_type in CUMULATIVE_TYPES and counts_larger(apple_type):
+            # A verified daily_series wins. In its absence disjoint sources
+            # both count, and overlapping activity contributes only once.
+            verified = self.verified(apple_type, floor, ceil)
+            def intervals():
+                for day, src, start, end, n, us, ue in self.conn.execute(
+                        "SELECT day,source_name,start_date,end_date,num,zoned_start_us,zoned_end_us "
+                        "FROM records WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL AND num BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 "
+                        "ORDER BY day", (apple_type, floor, ceil)):
+                    if day in verified:
+                        continue
+                    a = us / 1e6 if us is not None else _epoch(start)
+                    b = ue / 1e6 if ue is not None else _epoch(end)
+                    if a is not None:
+                        yield day, src, a, b if b is not None else a, n
+            return sorted(list(activity_totals(intervals())) + list(verified.items()))
+        elif apple_type in CUMULATIVE_TYPES:
             # Phone and watch both record the same walk. A flat SUM
             # double-counts (observed +35% on steps). Per-source day totals,
             # richest source wins - the honest approximation of Apple's
@@ -1650,16 +2031,17 @@ class Mirror:
             rows = self.conn.execute(
                 "SELECT day, MAX(s) FROM ("
                 "  SELECT day, source_name, SUM(num) AS s FROM records"
-                "  WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL"
+                "  WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL AND num BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308"
                 "  GROUP BY day, source_name"
                 ") GROUP BY day ORDER BY day", (apple_type, floor, ceil)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT day, AVG(num) FROM records "
-                "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL "
+                "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL AND num BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 "
                 "GROUP BY day ORDER BY day", (apple_type, floor, ceil)).fetchall()
+        rows = [(day, v) for day, v in rows if v is not None and math.isfinite(v)]
         if apple_type in PERCENT_TYPES:
-            rows = [(day, round(v * 100, 6)) for day, v in rows]
+            rows = [(day, round(v * 100, 6)) for day, v in rows if math.isfinite(v * 100)]
         # A day the phone has scored itself reads the phone's number. Not a
         # food day that had a leftover (the phone counted it), and not one
         # whose samples the diary accounts for one by one (see diet_state).
@@ -1673,18 +2055,57 @@ class Mirror:
         merged.update(ver)
         return sorted(merged.items())
 
-    def samples(self, apple_type, days, limit, floor=None, ceil=None, before=None):
-        """Newest first. `before` is the start of the last record a caller
-        already has: the page after it, with nothing repeated or skipped."""
+    def samples(self, apple_type, days, limit, floor=None, ceil=None, before=None, *, cursors=False):
+        """Old timestamp bounds remain exclusive. A split tie needs a second key."""
         floor, ceil = self._floor(days, floor), ceil or self.FAR
         left = self.diet_leftovers(apple_type)
+        stamp, _, tie = (before or self.FAR).partition("|")
+        def digest(uid):
+            return hashlib.sha256(str(uid).encode()).hexdigest()
+
+        # Order by absolute instant, including the repeated hour. Legacy
+        # rows have a local label and offset but no microsecond column.
+        instant = ("COALESCE(zoned_start_us, CAST(strftime('%s', substr(start_date,1,19)"
+                   " || substr(start_date,21,3) || ':' || substr(start_date,24,2)) AS INTEGER)"
+                   " * 1000000, CAST(strftime('%s',substr(start_date,1,19)) AS INTEGER)*1000000)")
+        boundary = ""
+        cutoff = 2**63 - 1
+        if tie:
+            if not re.fullmatch("[a-f0-9]{64}", tie):
+                raise ValueError("Invalid sample cursor")
+            ids = self.conn.execute(
+                f"SELECT uuid,{instant} FROM records WHERE type=? AND day>=? AND day<=? AND start_date=?",
+                (apple_type, floor, ceil, stamp))
+            match = next(((uid, start) for uid, start in ids if digest(uid) == tie), None)
+            if match is None:
+                raise ValueError("The sample cursor expired. Restart this window.")
+            boundary, cutoff = match
+        elif before:
+            at = _epoch(stamp)
+            if at is None:
+                try:
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    at = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+                except (ValueError, OverflowError):
+                    raise ValueError("Invalid sample cursor") from None
+            cutoff = round(at * 1000000)
         rows = self.conn.execute(
-            "SELECT start_date, end_date, value, num, source_name, entry_id, uuid "
-            "FROM records WHERE type=? AND day>=? AND day<=? AND start_date<? "
-            "ORDER BY start_date DESC LIMIT ?",
-            (apple_type, floor, ceil, before or self.FAR,
-             limit + len(left))).fetchall()
-        rows = [r[:6] for r in rows if r[6] not in left][:limit]
+            f"SELECT start_date, end_date, value, num, source_name, entry_id, uuid, {instant} AS instant "
+            "FROM records WHERE type=? AND day>=? AND day<=? "
+            # Exclude legacy invalid numeric samples before pagination so
+            # they cannot hide the next valid row. Keep text-only categories.
+            "AND (num BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 "
+            "OR (num IS NULL AND LOWER(COALESCE(value,'')) NOT IN ('nan','inf','-inf','infinity','-infinity'))) "
+            f"AND ({instant}, uuid) < (?, ?) "
+            "ORDER BY instant DESC, uuid DESC LIMIT ?",
+            (apple_type, floor, ceil, cutoff, boundary, limit + len(left) + 1)).fetchall()
+        page = [r for r in rows if r[6] not in left]
+        split = len(page) > limit and (page[limit-1][7] == page[limit][7]
+                                       or page[limit-1][7] % 1000000 != 0)
+        rows = []
+        for i, r in enumerate(page[:limit]):
+            cursor = r[0] + "|" + digest(r[6]) if split and i == limit-1 else None
+            rows.append(r[:6] + ((cursor,) if cursors else ()))
         if apple_type in PERCENT_TYPES:
             # Apple hands these over as a fraction (0.97) and that is what
             # is stored. Every read says percent (97), as the app and the
@@ -1907,11 +2328,66 @@ class Mirror:
         return left, settled
 
     def workouts(self, days, floor=None, ceil=None):
+        """Match the phone's WorkoutJoin at read time. Keep both source rows."""
         floor, ceil = self._floor(days, floor), ceil or self.FAR
-        return self.conn.execute(
+        rows = self.conn.execute(
             "SELECT activity_type, start_date, end_date, duration, "
-            "duration_unit, source_name FROM workouts WHERE day>=? AND day<=? "
-            "ORDER BY start_date DESC", (floor, ceil)).fetchall()
+            "duration_unit, source_name, uuid FROM workouts WHERE day>=? AND day<=? ",
+            (floor, ceil)).fetchall()
+        third_party = ("strava", "nike", "runkeeper", "mapmyrun", "fitbit",
+                       "garmin", "myfitnesspal", "peloton", "zwift", "komoot", "adidas")
+        candidates, result = [], []
+        for row in rows:
+            try:
+                start, end = (datetime.strptime(v, "%Y-%m-%d %H:%M:%S %z").timestamp()
+                              for v in row[1:3])
+            except (ValueError, TypeError, OverflowError):
+                result.append(row)
+                continue
+            source = (row[5] or "").lower()
+            rank = 0 if "watch" in source else 2 if any(x in source for x in third_party) else 1
+            candidates.append(((rank, start - end, row[5] or "", row[6]), start, end, source, row))
+        def health_id(v):
+            # The phone's UUID(uuidString:): 8-4-4-4-12 hex, nothing else.
+            parts = v.split("-")
+            return ([len(p) for p in parts] == [8, 4, 4, 4, 12]
+                    and all(c in "0123456789abcdefABCDEF" for p in parts for c in p))
+
+        def apart(a, b, src, source, activity):
+            # Two rows under one name are two workouts, except a direct
+            # Garmin push ("garmin-...") beside its health store copy,
+            # as the phone's WorkoutJoin.same has it.
+            if src != source:
+                return True
+            # Missing stages are stored as HKWorkoutActivityTypeWorkout.
+            # That placeholder cannot establish a same-source match.
+            if activity in ("hkworkoutactivitytypeworkout", "hkworkoutactivitytype"):
+                return False
+            return ((a.startswith("garmin-") and health_id(b))
+                    or (b.startswith("garmin-") and health_id(a)))
+
+        # Bound the search to nearby hours. Do not expand malformed long ranges.
+        buckets, long_rows = {}, []
+        for _, start, end, source, row in sorted(candidates):
+            sport = (row[0] or "").strip().lower()
+            uid = row[6] if isinstance(row[6], str) else ""
+            hours = range(int(start // 3600), int(end // 3600) + 1)
+            if len(hours) > 48:
+                near = [item for group in buckets.values() for item in group]
+            else:
+                near = [item for hour in hours for item in buckets.get((sport, hour), ())]
+            if sport and any(other == sport and apart(uid, oid, src, source, sport) and
+                             min(end, hi) - max(start, lo) >= .5 * max(60, end-start, hi-lo)
+                             for other, src, lo, hi, oid in near + long_rows):
+                continue
+            result.append(row)
+            item = (sport, source, start, end, uid)
+            if len(hours) > 48:
+                long_rows.append(item)
+            else:
+                for hour in hours:
+                    buckets.setdefault((sport, hour), []).append(item)
+        return [r[:6] for r in sorted(result, key=lambda r: (r[1], r[6]), reverse=True)]
 
     def nutrition(self, days, floor=None, ceil=None):
         """The meal diary: entries grouped by day, full nutrient detail."""
@@ -2104,7 +2580,7 @@ class Mirror:
                 if len(parts) > 2 and parts[2]:
                     detail += " (" + parts[2].replace(",", ", ") + ")"
                 out.append({"time": s[:16], "kind": kind, "valence": num, "feeling": detail,
-                            "source": src})
+                            "source": ai_source_label(src)})
             elif t in symptom_ids:
                 name = short_key(t).replace("_", " ")
                 try:
@@ -2113,7 +2589,7 @@ class Mirror:
                     code = None
                 out.append({"time": s[:16], "kind": "symptom", "name": name,
                             "severity": severity(t, v), "severity_code": code,
-                            "source": src})
+                            "source": ai_source_label(src)})
                 symptom_types.add(name)
         return {"entries": out, "symptom_types_seen": sorted(symptom_types),
                 "scale": {"valence": "-1 very unpleasant to +1 very pleasant",
@@ -2147,7 +2623,12 @@ class Mirror:
                  "AsleepUnspecified": "asleep", "Awake": "awake"}
 
         def parse(s):
-            return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S")
+            # A fixed offset on each endpoint preserves local labels, while
+            # comparisons and subtraction are by absolute instant.
+            try:
+                return datetime.strptime(s, "%Y-%m-%d %H:%M:%S %z")
+            except ValueError:
+                return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
 
         segs = []
         for s, e, v, src in rows:
@@ -2161,6 +2642,7 @@ class Mirror:
             if b > a:
                 segs.append((a, b, stage, src))
 
+        segs.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
         sessions, cur = [], None
         for a, b, stage, _src in segs:
             if stage == "awake":
@@ -2196,21 +2678,57 @@ class Mirror:
                           key=lambda x: x[0])
             is_night = h >= min_hours
             spans = [(a, b)] + [(x[0], x[1]) for x in naps]
-            # Stages from one source, the one with the most sleep that
-            # day (richest source wins, as for steps). Each app scores
-            # stages its own way, so mixing two adds them up.
-            by_src = {}
+            # Prefer the richest scorer for overlapping recordings. Retain
+            # disjoint parts (including naps) from another device. Clip and
+            # union same-source duplicates before ranking or summing stages.
+            sources = {}
             for s, e, stage, src in segs:
-                if any(s < sb + tol and e > sa - tol for sa, sb in spans):
-                    st = by_src.setdefault(src, {})
-                    st[stage] = st.get(stage, 0.0) + (e - s).total_seconds() / 60
-            stages = max(by_src.values(), default={},
-                         key=lambda st: sum(v for k, v in st.items() if k != "awake"))
+                for sa, sb in spans:
+                    lo, hi = (sa - tol, sb + tol) if stage == "awake" else (sa, sb)
+                    if s < hi and e > lo:
+                        sources.setdefault(src, set()).add((max(s, lo), min(e, hi), stage))
+
+            def unique(parts):
+                until = None
+                for start, end, stage in sorted(parts):
+                    if until is not None:
+                        start = max(start, until)
+                    if end > start:
+                        yield start, end, stage
+                        until = end
+
+            scored = {}
+            for src, parts in sources.items():
+                asleep = list(unique(p for p in parts if p[2] != "awake"))
+                if asleep:
+                    scored[src] = asleep
+            stages = {}
+            covered = []
+            def duration(p):
+                return (p[1] - p[0]).total_seconds() / 60
+
+            ranked_sources = sorted(scored, key=lambda src: (-sum(map(duration, scored[src])), src))
+            for idx, src in enumerate(ranked_sources):
+                for s, e, stage in scored[src]:
+                    # Two scorers describing the same interval must not be
+                    # spliced into a fabricated stage. Preserve whole handoffs.
+                    if any(s < y and e > x for x, y in covered):
+                        continue
+                    stages[stage] = stages.get(stage, 0) + duration((s, e))
+                    covered.append((s, e))
+                if idx == 0:
+                    awake = sum(duration(p) for p in unique(p for p in sources[src] if p[2] == "awake"))
+                    if awake:
+                        stages["awake"] = awake
+            uncovered = (h + sum(x[2] for x in naps)) * 60 - sum(
+                v for k, v in stages.items() if k != "awake")
             entry = {"night": key,
                      "bedtime": a.strftime("%Y-%m-%d %H:%M"),
                      "wake": b.strftime("%Y-%m-%d %H:%M"),
                      "asleep_hours": round(h + sum(x[2] for x in naps), 2),
                      "stages_min": {k: round(v) for k, v in sorted(stages.items())}}
+            if uncovered >= 0.5:
+                entry["unclassified_min"] = round(uncovered)
             if naps or not is_night:
                 entry["night_hours"] = round(h, 2) if is_night else 0.0
                 entry["naps"] = [{"start": x[0].strftime("%Y-%m-%d %H:%M"),
@@ -2243,7 +2761,9 @@ _WINDOW_ARG = {"type": "integer",
 
 
 def _days(text):
-    return {"days": {"type": "integer", "description": text}, **_RANGE}
+    return {"days": {"type": "integer", "description": text +
+                     ". Lookback from today. For one calendar date use matching from and to dates."},
+            **_RANGE}
 
 
 _BY_DAY = {"type": "object", "additionalProperties": {"type": "number"},
@@ -2285,7 +2805,7 @@ TOOLS = [
                     "first. Use it when the times of single readings "
                     "matter. For daily totals use metric_daily. When a "
                     "page is full (limit records), pass the last record's "
-                    "start as before to get the next page. A weight "
+                    "cursor if present, otherwise its start, as before. A weight "
                     "(body_mass), water (dietary_water) or body fat record "
                     "you logged carries an id that edit_entry and "
                     "delete_entry take.",
@@ -2295,7 +2815,7 @@ TOOLS = [
          "limit": {"type": "integer",
                    "description": "Max records (default 200, max 1000)"},
          "before": {"type": "string",
-                    "description": "Paging: the start of the last record "
+                    "description": "Paging: cursor or start of the last record "
                                    "you already have. Returns the records "
                                    "before it."}},
          "required": ["metric"]}},
@@ -2745,6 +3265,14 @@ def listed_tools(mirror, writes=True):
         return tools
     return [t for t in tools if t["name"] != "medications"]
 
+# The Marrow icon for an AI app that shows one next to the server (MCP
+# 2025-11-25 serverInfo.icons; older clients ignore the field). Inline, 96 px,
+# because a self-hosted server has no public address an app could trust an
+# icon from. It is the app's own icon.
+SERVER_ICON = "data:image/png;base64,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"
+SERVER_ICONS = [{"src": SERVER_ICON, "mimeType": "image/png", "sizes": ["96x96"]}]
+SERVER_WEBSITE = "https://marrowhealthapp.com/mcp"
+
 CAPABILITIES = {"tools": {"listChanged": False},
                 "prompts": {"listChanged": False},
                 "resources": {"subscribe": False, "listChanged": False}}
@@ -2758,7 +3286,9 @@ INSTRUCTIONS = (
     "is missing or stale: check it before concluding something did not happen. "
     "Reads take days back, or from and to on the phone's calendar. Health "
     "metrics are in stored SI units and strength sets carry their unit. If the "
-    "user has turned on Allow AI write in the app you can also log and change "
+    "connection allows writing in the app (Writes to Apple Health on iPhone, "
+    "Writes to Health Connect on Android, Allow AI write in earlier versions. "
+    "A paired server can still have it off) you can also log and change "
     "things when they ask: meals, water, weight, workouts (log_workout, "
     "log_strength), sleep, symptoms, mood and daily targets. To correct or "
     "remove something already logged use edit_entry and delete_entry with "
@@ -2834,7 +3364,11 @@ PROMPT_TEXT = {
         "the text says otherwise. If a quantity is unclear, make a reasonable "
         "estimate and say so. Afterwards, confirm in one line what was "
         "logged. If write-back is turned off in the app, say how to turn it "
-        "on (Marrow, Connects, AI & Exports, this connection, Allow AI write)."),
+        "on (Marrow, Connects, AI on iPhone or AI & Exports on Android, this "
+        "connection, Writes to Apple Health or Writes to Health Connect. "
+        "Earlier versions may say Allow AI write). Pairing alone does not "
+        "mean writing is on, and the phone's health permissions can still "
+        "block it."),
 }
 
 # Resources: the context an AI should have before it is asked anything.
@@ -2920,7 +3454,14 @@ def tool_result(payload):
     """A tools/call result: the JSON as text for every client, and the
     same object as structuredContent for the clients that read it (the
     tools with an outputSchema always answer with an object)."""
-    text = json.dumps(payload, sort_keys=True)
+    try:
+        text = json.dumps(payload, sort_keys=True, allow_nan=False)
+    except ValueError:
+        # Infinity or NaN in a stored value. Python would write it as a
+        # bare word, which is not JSON: the client then fails to read the
+        # whole reply, not just that number.
+        payload = json_safe(payload)
+        text = json.dumps(payload, sort_keys=True, allow_nan=False)
     out = {"content": [{"type": "text", "text": text}], "isError": False}
     # Garmin's words go beside the data, never into it: structuredContent
     # stays the tool's own shape.
@@ -2930,9 +3471,99 @@ def tool_result(payload):
         out["structuredContent"] = payload
     return out
 
-WB_DELIVERY = ("Sent to the phone. It appears in Marrow within seconds when "
-               "the app is open or notifications are on, otherwise the next "
-               "time Marrow opens.")
+
+def json_safe(value):
+    """`value` without NaN or Infinity. A key holding one is left out (the
+    output schemas type their values as numbers, none is required), a list
+    keeps its length with null in that place."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()
+                if not (isinstance(v, float) and not math.isfinite(v))}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
+
+
+# The protocol revisions a client may ask for at initialize and get back.
+# The reply to a known one must be that same one: a client that only
+# speaks an older revision drops the connection when told a newer one.
+SUPPORTED_PROTOCOLS = (PROTOCOL_VERSION, "2025-03-26", "2024-11-05")
+
+
+def negotiate_protocol(params):
+    """The protocolVersion for an initialize reply: the client's own when
+    this server speaks it, else the newest this server speaks."""
+    asked = params.get("protocolVersion") if isinstance(params, dict) else None
+    if isinstance(asked, str) and asked in SUPPORTED_PROTOCOLS:
+        return asked
+    return PROTOCOL_VERSION
+
+
+class McpCounts:
+    """How /mcp calls ended, as counts only: method, tool name and outcome
+    from fixed lists, plus the client family and protocol revision seen at
+    initialize. No arguments, answers, error text, addresses, tokens or
+    names a caller made up (an unknown tool or client counts as "other").
+    Kept in memory, gone at restart."""
+
+    METHODS = ("initialize", "ping", "tools/list", "tools/call", "prompts/list",
+               "prompts/get", "resources/list", "resources/templates/list",
+               "resources/read")
+    OUTCOMES = ("ok", "empty", "bad_arguments", "write_refused", "unknown_tool",
+                "server_error", "rpc_error", "bad_request", "unauthorized")
+    FAMILIES = ("claude", "chatgpt", "openai", "cursor", "gemini", "copilot",
+                "vscode", "windsurf", "cline", "goose", "mcp-remote", "inspector")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.calls = defaultdict(int)
+        self.clients = defaultdict(int)
+        self.protocols = defaultdict(int)
+        self.tools = frozenset(t["name"] for t in TOOLS) | {"pending_entries"}
+
+    def refusal(self, tool):
+        """The outcome for a tool call the tool itself turned down."""
+        if tool not in self.tools:
+            return "unknown_tool"
+        return "write_refused" if tool in WRITE_TOOL_NAMES else "bad_arguments"
+
+    def note(self, method, tool, outcome):
+        method = method if method in self.METHODS else "other"
+        tool = (tool if tool in self.tools else "other") if method == "tools/call" else ""
+        outcome = outcome if outcome in self.OUTCOMES else "other"
+        with self.lock:
+            self.calls[(method, tool, outcome)] += 1
+
+    def hello(self, params):
+        """One initialize: which family of client, which revision."""
+        info = params.get("clientInfo") if isinstance(params, dict) else None
+        name = info.get("name") if isinstance(info, dict) else None
+        name = name.lower() if isinstance(name, str) else ""
+        family = next((f for f in self.FAMILIES if f in name), "other")
+        asked = params.get("protocolVersion") if isinstance(params, dict) else None
+        if isinstance(asked, str) and asked in SUPPORTED_PROTOCOLS:
+            revision = asked
+        elif isinstance(asked, str) and re.fullmatch(r"20\d\d-\d\d-\d\d", asked):
+            revision = "newer" if asked > PROTOCOL_VERSION else "older"
+        else:
+            revision = "other"
+        with self.lock:
+            self.clients[family] += 1
+            self.protocols[revision] += 1
+
+    def snapshot(self):
+        with self.lock:
+            rows = [{"method": m, "tool": t, "outcome": o, "count": n}
+                    for (m, t, o), n in sorted(self.calls.items())]
+            return {"version": __version__, "total": sum(r["count"] for r in rows),
+                    "calls": rows, "clients": dict(sorted(self.clients.items())),
+                    "protocols": dict(sorted(self.protocols.items()))}
+
+WB_DELIVERY = ("Queued, not yet applied. The phone applies it at Marrow's "
+               "next successful sync or when the app is opened while "
+               "connected. Until then, say it is waiting, not logged.")
 
 
 def _wb_num(src, key, lo, hi, required=True):
@@ -3665,7 +4296,7 @@ def is_cumulative(mirror, key):
     a growing total against full days before its day is over (the
     partial-day rule), and neither does this server."""
     t = mirror.resolve(key)
-    return bool(t) and any(h in t for h in SUM_HINTS)
+    return bool(t) and t in CUMULATIVE_TYPES
 
 
 def metric_unit(mirror, key):
@@ -3797,8 +4428,7 @@ def what_changed(mirror, args):
             "SELECT COUNT(DISTINCT session_id), COUNT(*), "
             "COALESCE(SUM(COALESCE(weight,0)*COALESCE(reps,0)),0) FROM strength_sets "
             "WHERE kind!='warmup' AND day>=? AND day<=?", (lo, hi)).fetchone()
-        workouts = mirror.conn.execute(
-            "SELECT COUNT(*) FROM workouts WHERE day>=? AND day<=?", (lo, hi)).fetchone()[0]
+        workouts = len(mirror.workouts(0, floor=lo, ceil=hi))
         return {"lifting_sessions_per_week": _per_week(sessions, span),
                 "working_sets_per_week": _per_week(sets, span),
                 "volume_per_week": _per_week(volume, span),
@@ -3893,14 +4523,15 @@ def data_quality(mirror, args):
             sources = [source_brand(t)]
         metrics.append({"key": key, "unit": unit or "", "first_day": lo, "latest_day": hi,
                         "days_with_data": cov, "coverage_pct": round(cov * 100 / days),
-                        "cadence": cadence, "sources": sources,
+                        "cadence": cadence, "sources": [ai_source_label(v) for v in sources],
                         "stale": key in stale,
                         "verified_days": len(mirror.verified(t, floor, today))})
         if key in stale:
             issues.append(f"{_plain(key).capitalize()} has not synced since {hi}")
-        if len(sources) > 1 and any(h in t for h in SUM_HINTS):
-            issues.append(f"{key} comes from {len(sources)} sources, the richest "
-                          "source wins each day (no double counting)")
+        if len(sources) > 1 and t in CUMULATIVE_TYPES:
+            rule = ("overlapping activity counts once and separate intervals add up"
+                    if counts_larger(t) else "the richest source wins each day")
+            issues.append(f"{key} comes from {len(sources)} sources, {rule}")
     d_days, d_last, d_n = mirror.conn.execute(
         "SELECT COUNT(DISTINCT day), MAX(day), COUNT(*) FROM diary WHERE day>=?",
         (floor,)).fetchone()
@@ -3924,8 +4555,7 @@ def data_quality(mirror, args):
         "SELECT COUNT(DISTINCT session_id), MAX(day) FROM strength_sets WHERE day>=?",
         (floor,)).fetchone()
     s_last_any = mirror.conn.execute("SELECT MAX(day) FROM strength_sets").fetchone()[0]
-    w_n = mirror.conn.execute("SELECT COUNT(*) FROM workouts WHERE day>=?",
-                              (floor,)).fetchone()[0]
+    w_n = len(mirror.workouts(0, floor=floor))
     training = {"lifting_sessions": s_n, "latest_lifting_day": s_last or s_last_any,
                 "workouts": w_n}
     dev = mirror.device()
@@ -4155,21 +4785,23 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
             days, lo, hi = window(30, 400)
             return {"metric": short_key(t),
                     "days": {d: round(v, 3)
-                             for d, v in mirror.daily(t, days, floor=lo, ceil=hi)}}
+                             for d, v in mirror.daily(t, days, floor=lo, ceil=hi)
+                             if v is not None and math.isfinite(v)}}
         days, lo, hi = window(7, 400)
         before = args.get("before")
-        before = str(before)[:40] if before not in (None, "") else None
+        before = str(before)[:128] if before not in (None, "") else None
         rows = mirror.samples(t, days, clamp("limit", 200, 1000),
-                              floor=lo, ceil=hi, before=before)
+                              floor=lo, ceil=hi, before=before, cursors=True)
         # A weight or water row an AI logged carries its entry id.
         return [{"start": s, "end": e,
-                 "value": num if num is not None else v, "source": src,
-                 **({"id": entry} if entry else {})}
-                for s, e, v, num, src, entry in rows]
+                 "value": num if num is not None else v, "source": ai_source_label(src),
+                 **({"id": entry} if entry else {}),
+                 **({"cursor": cursor} if cursor else {})}
+                for s, e, v, num, src, entry, cursor in rows]
     if name == "workouts":
         days, lo, hi = window(30, 400)
         return [{"activity": a, "start": s, "end": e, "duration": d,
-                 "unit": u, "source": src}
+                 "unit": u, "source": ai_source_label(src)}
                 for a, s, e, d, u, src in mirror.workouts(days, floor=lo, ceil=hi)]
     if name == "nutrition_log":
         days, lo, hi = window(7, 90)
@@ -4180,8 +4812,45 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
     raise ValueError(f"unknown tool: {name}")
 
 
+def pairing_problem(base):
+    """Keep in sync with the iOS pairing policy. No secret-bearing error text."""
+    malformed = ("Set --url or MARROW_URL to the server base address your phone can reach, "
+                 "including https:// or http:// and the port if needed. "
+                 "For Docker, use the host address and published port.")
+    if not base or any(c.isspace() or ord(c) < 32 or c in "\\?#" for c in base):
+        return malformed
+    try:
+        parts = urlparse(base)
+        host = parts.hostname
+        if (parts.scheme not in ("http", "https") or not host or parts.username is not None
+                or parts.port == 0 or parts.netloc.endswith(":") or "%" in host):
+            return malformed
+    except ValueError:
+        return malformed
+    if parts.scheme == "https":
+        return None
+    try:
+        # Numeric spellings must never fall through to the short LAN name rule.
+        a, b, _, _ = socket.inet_aton(host)
+    except (OSError, UnicodeError):
+        if host.endswith(".local") or re.fullmatch(r"[a-z0-9-]+", host):
+            return None
+    else:
+        if (a in (10, 127) or (a == 172 and 16 <= b <= 31)
+                or (a, b) in ((192, 168), (169, 254))):
+            return None
+    return ("Set --url or MARROW_URL to an HTTPS address reachable from your phone. "
+            "For Tailscale, use the HTTPS address from Tailscale Serve. "
+            "For Docker on a trusted LAN, use the host's private IPv4 address and published port.")
+
+
 def pair_page(pairing):
-    info = json.dumps(pairing)
+    base = pairing["url"].strip().rstrip("/")
+    issue = pairing_problem(base)
+    if issue:
+        return ("<!doctype html><meta charset=utf-8><title>Pair Marrow</title>"
+                "<h2>Check the server address</h2><p>" + html.escape(issue) + "</p>").encode()
+    info = json.dumps(dict(pairing, url=base))
     shown = html.escape(info)
     try:
         import segno
@@ -4197,8 +4866,10 @@ def pair_page(pairing):
 <title>Pair Marrow</title>
 <body style="font-family:-apple-system,sans-serif;max-width:32em;margin:3em auto">
 <h2>Pair Marrow with this server</h2>
-<p>On your phone: <b>Marrow → Connects → AI &amp; Exports → Self-hosted → Your own server → Pair a server</b>, then scan:</p>
+<p>On your phone: <b>Marrow → Connects → AI (iPhone) or AI &amp; Exports (Android) → Self-hosted → Your own server → Pair a server</b>, then scan:</p>
 {qr}
+<p style="color:#666">iPhone 1.8 and 1.8.1: Connects → AI &amp; Exports. Before 1.8: Connects → AI → Server MCP.</p>
+<p style="color:#666">Pairing alone does not mean writing is on. New connections allow writing by default, subject to the phone's health permissions. A connection you set read-only or switched off stays that way. The switch is <b>Writes to Apple Health</b> (iPhone) or <b>Writes to Health Connect</b> (Android). Earlier versions may say Allow AI write.</p>
 <p style="color:#666">Manual fallback, pairing JSON:</p>
 <pre style="background:#f4f4f2;padding:1em;overflow:auto">{shown}</pre>
 </body>""".encode()
@@ -4309,10 +4980,11 @@ class ReadLog:
                     "last": iso(self.last) if self.last else None}
 
 
-def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
+def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None):
     # One sqlite connection serves every thread: a push and a tool call must
     # not interleave their statements.
     lock = threading.RLock()
+    counts = counts if counts is not None else McpCounts()
     # Older callers and tests pass no log: reads are then kept in memory.
     reads = reads if reads is not None else ReadLog()
 
@@ -4402,6 +5074,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                     return self._json(200, mirror.inbox_items())
             if path == "/reads":
                 return self._json(200, reads.snapshot())
+            if path == "/mcp-counts":
+                return self._json(200, counts.snapshot())
             return self._json(404, {"error": "not found"})
 
         def _decoded(self, raw):
@@ -4449,6 +5123,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
             authed = (self._mcp_authed() if path == "/mcp"
                       else self._app_authed())
             if not authed:
+                if path == "/mcp":
+                    counts.note("", "", "unauthorized")
                 self.close_connection = True
                 return self._json(401, {"error": "bad bearer token"
                                         if path == "/mcp"
@@ -4505,10 +5181,12 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
             try:
                 msg = json.loads(raw)
             except Exception:
+                counts.note("", "", "bad_request")
                 return self._json(400, {"error": "not JSON"})
             if not isinstance(msg, dict):
                 # A batch (an array) or a bare value. Batches left the
                 # protocol in 2025-06-18.
+                counts.note("", "", "bad_request")
                 return self._json(400, {
                     "jsonrpc": "2.0", "id": None,
                     "error": {"code": -32600,
@@ -4518,16 +5196,30 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                 method = ""
             if "id" not in msg:
                 return self._json(202)
+            if "method" not in msg and ("result" in msg or "error" in msg):
+                # A client's reply (to a ping, say), not a request: it is
+                # taken in and gets no JSON-RPC answer of its own.
+                return self._json(202)
             rid = msg["id"]
+            if not method:
+                counts.note("", "", "bad_request")
+                return self._json(200, {"jsonrpc": "2.0", "id": rid,
+                                        "error": {"code": -32600,
+                                                  "message": "method must be a string"}})
             params = msg.get("params") or {}
+            tool = ""
+            outcome = "ok"
             try:
                 if method == "initialize":
+                    counts.hello(params)
                     reads.note(ReadLog.client_name(params))
-                    result = {"protocolVersion": PROTOCOL_VERSION,
+                    result = {"protocolVersion": negotiate_protocol(params),
                               "capabilities": CAPABILITIES,
                               "serverInfo": {"name": "marrow-selfhost",
                                              "title": "Marrow Health (self-hosted)",
-                                             "version": __version__},
+                                             "version": __version__,
+                                             "icons": SERVER_ICONS,
+                                             "websiteUrl": SERVER_WEBSITE},
                               "instructions": INSTRUCTIONS}
                 elif method == "ping":
                     result = {}
@@ -4542,6 +5234,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                 elif method == "tools/call":
                     if not isinstance(params, dict):
                         raise ValueError("params must be an object")
+                    name = params.get("name")
+                    tool = name if isinstance(name, str) else ""
                     tool_args = params.get("arguments")
                     if tool_args is None:
                         tool_args = {}
@@ -4549,26 +5243,42 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None):
                         raise ValueError("arguments must be an object")
                     reads.note()
                     with lock:
-                        payload = call_tool(mirror, str(params.get("name") or ""),
+                        payload = call_tool(mirror, str(name or ""),
                                             tool_args, client="Your AI")
                     result = tool_result(payload)
+                    if isinstance(payload, (list, dict)) and not payload:
+                        outcome = "empty"
                 else:
                     with lock:
                         result = mcp_extra(mirror, method, params)
                     if result is None:
+                        counts.note(method, "", "rpc_error")
                         return self._json(200, {"jsonrpc": "2.0", "id": rid,
                                                 "error": {"code": -32601,
-                                                          "message": f"no {method}"}})
+                                                          "message": f"no {method[:80]}"}})
             except RpcError as e:
+                counts.note(method, tool, "rpc_error")
                 return self._json(200, {"jsonrpc": "2.0", "id": rid,
                                         "error": {"code": e.code, "message": e.message}})
             except Exception as e:
+                refused = type(e) is ValueError
+                outcome = counts.refusal(tool) if refused else "server_error"
+                if method != "tools/call":
+                    # isError belongs to a tool result. Any other method
+                    # that fails answers with a JSON-RPC error, or the
+                    # client cannot read the reply as what it asked for.
+                    counts.note(method, "", "server_error")
+                    return self._json(200, {
+                        "jsonrpc": "2.0", "id": rid,
+                        "error": {"code": -32603,
+                                  "message": "the server could not complete that request"}})
                 # A tool's own ValueError is written for the AI. Anything
                 # else stays generic (no paths or internals on the wire).
-                text = (f"Error: {e}" if type(e) is ValueError
+                text = (f"Error: {e}" if refused
                         else "Error: the server could not complete that call")
                 result = {"content": [{"type": "text", "text": text}],
                           "isError": True}
+            counts.note(method, tool, outcome)
             return self._json(200, {"jsonrpc": "2.0", "id": rid,
                                     "result": result})
 
@@ -4623,14 +5333,21 @@ def main():
     app_token = load_token(data / ".app-token")
     mcp_token = load_token(data / ".mcp-token")
     mirror = Mirror(data)
-    base = (args.url or f"http://{lan_ip()}:{args.port}").rstrip("/")
+    base = (args.url or f"http://{lan_ip()}:{args.port}").strip().rstrip("/")
     pairing = {"url": base, "token": app_token, "name": "Self-hosted server"}
 
     # Flushed: under Docker, systemd or nohup stdout is not a terminal,
     # and a buffered pairing link never reached the log.
     print(f"Marrow self-hosted server on {args.host}:{args.port}", flush=True)
-    print(f"  pair:   {base}/pair?token={app_token}", flush=True)
-    print(f"  agents: {base}/mcp   (Authorization: Bearer {mcp_token})", flush=True)
+    issue = pairing_problem(base)
+    if issue:
+        # Keep serving paired devices while the operator corrects the advertised address.
+        print("  Pairing unavailable. " + issue, flush=True)
+    else:
+        if urlparse(base).hostname in ("127.0.0.1", "localhost", "::1"):
+            print("  Loopback points to the phone itself. Set --url or MARROW_URL for another device.", flush=True)
+        print(f"  pair:   {base}/pair?token={app_token}", flush=True)
+        print(f"  agents: {base}/mcp   (Authorization: Bearer {mcp_token})", flush=True)
     ThreadingHTTPServer((args.host, args.port),
                         make_handler(mirror, app_token, mcp_token, pairing,
                                      ReadLog(data / ".mcp-reads.json"))).serve_forever()

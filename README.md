@@ -45,12 +45,28 @@ tell it the address your phone reaches this machine at with `MARROW_URL`
 (the same as `--url`). Without it the pairing URL and QR code point at an
 address nothing outside Docker can open.
 
-Open the pairing URL on any screen, then in Marrow: **Connects, AI &
-Exports, Self-hosted, Your own server, Pair a server**, and scan (before Marrow 1.8:
-Connects, AI, Server MCP). From then on the app's background pushes keep
-the mirror current with the app closed. The app pairs over plain http only on
-your own networks (a private or tailnet IPv4 address, a `.local` or `.ts.net`
-name, a short LAN name). A public address needs https (`--url https://...`).
+Open the pairing URL on any screen, then in Marrow 1.8.2: **Connects, AI**
+on iPhone or **Connects, AI & Exports** on Android, then **Self-hosted, Your
+own server, Pair a server**, and scan (iPhone 1.8 and 1.8.1: Connects, AI &
+Exports. Before Marrow 1.8: Connects, AI, Server MCP). From then on the app's background pushes keep
+the mirror current with the app closed.
+
+### Choosing the address for your phone
+
+The QR uses the advertised server address, which may differ from the address
+in your browser. Set it with `--url` or `MARROW_URL` and restart the server.
+Use the base address without a pairing link, token or query string.
+
+- On trusted home Wi-Fi, iOS accepts HTTP with a private IPv4 address,
+  a `.local` name or a short LAN name, for example `http://192.168.1.20:8800`.
+- For Tailscale, use the HTTPS URL from Tailscale Serve. HTTP with a
+  100.64.0.0/10 address or a `.ts.net` name will fail on iOS. Use HTTPS
+  for public servers, IPv6, `.lan` and `.home.arpa` names too.
+- In Docker, use the host address and published port reachable from the phone.
+  Loopback on the phone points back to the phone.
+
+Keep the QR, pairing link and tokens private. For support, share only the
+address format and error message.
 
 ### Upgrading
 
@@ -118,10 +134,19 @@ curl -s http://<server-ip>:8800/mcp \
 
 Thirteen read tools. The server also carries write tools (log a meal, water,
 weight, a workout, lifting sets, sleep, a symptom or a mood, change or remove
-a diary entry, undo), and lists them only once you allow it: in Marrow open
-Connects, AI & Exports, Self-hosted, Your own server, and turn on **Allow AI write** (Marrow
-1.7.1 or later). Until then a self-hosted server serves the reads and nothing
-an agent can call writes to your health record.
+a diary entry, undo), and lists them only while writing is allowed for this
+connection. In Marrow open Connects, AI (iPhone) or Connects, AI & Exports
+(Android), then Self-hosted, Your own server, and check **Writes to Apple
+Health** (iPhone) or **Writes to Health Connect** (Android). Earlier versions
+may say **Allow AI write** (Marrow 1.7.1 or later, under AI & Exports on
+iPhone 1.8 and 1.8.1).
+
+In Marrow 1.8.2 a new connection allows writing by default, subject to the
+phone's health permissions. A connection that was read-only or that you
+switched off stays that way after updating. Paired does not mean
+write-enabled: while the switch or the permission is off, a self-hosted
+server serves the reads and nothing an agent can call writes to your health
+record.
 
 A write waits on the server until the phone picks it up, which is the next
 time Marrow opens or wakes in the background. A self-hosted server cannot
@@ -229,7 +254,8 @@ All four are in the free tier. Setup for all of them:
 
 **Marrow Connect** is the hosted Pro path: Marrow runs the mirror, and
 ChatGPT, Claude or Gemini read it with the phone asleep and nothing to run.
-It can log for you as well, once you turn on Allow AI write in the app, and
+It can log for you as well, while Writes to Apple Health or Writes to Health
+Connect is on for that connection (Allow AI write in earlier versions), and
 it reaches the phone with a push, so an entry lands in seconds.
 <https://marrowhealthapp.com/connect>
 

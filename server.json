@@ -1,8 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
   "name": "tech.skeletonarmy/marrow",
-  "description": "Marrow Health: your Apple Health data over MCP, from the free iOS app. Reads, and writes on demand.",
-  "version": "0.4.5",
+  "title": "Marrow Health: self-hosted Apple Health MCP server",
+  "description": "Connect AI to Apple Health, meals and workouts from Marrow on iPhone. Free, on your own server.",
+  "version": "0.4.6",
   "repository": {
     "url": "https://github.com/MarrowHealth/marrow-mcp",
     "source": "github"
@@ -12,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "marrow-mcp",
-      "version": "0.4.5",
+      "version": "0.4.6",
       "transport": {
         "type": "streamable-http",
         "url": "http://localhost:8800/mcp"

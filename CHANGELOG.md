@@ -3,6 +3,44 @@
 Earlier releases are described on the
 [GitHub releases page](https://github.com/MarrowHealth/marrow-mcp/releases).
 
+## 0.4.6 (2026-12)
+
+A privacy and accuracy update. Nothing changes in how the server is run:
+the same command line, the same port (8800), the same data folder and the
+same tokens. The phone stays paired and agents keep their token.
+
+### Changed
+
+- Privacy: source and device names in answers to an AI are reduced to a
+  known app or device name. A watch or phone you named yourself reads as
+  "Apple Watch" or "iPhone", a Garmin model keeps its model name, and
+  anything else reads as "Other app". Grouping, edits and overlap still
+  use the original source. An agent that matched on an exact device name
+  will now see the short name.
+
+### Fixed
+
+- The server tells your AI when a write is waiting for the next sync.
+  Open Marrow while connected to pick it up.
+
+- Garmin: a workout pushed directly from Garmin and its copy from the
+  health store now count as one workout.
+- Activity recorded by more than one source: overlapping activity counts
+  once and separate intervals add up, for the totals the app counts this
+  way. A day value from the phone still wins.
+- Sleep: overlapping recordings of one sleep use the richest source.
+  Separate parts from another device, naps included, are kept.
+- An infinite or NaN value saved by an older version no longer breaks
+  reads. It is left out of day values and totals, the rest is read.
+- The pairing page says "Check the server address" and what to set
+  (`--url` or `MARROW_URL`) when the advertised address is not one the
+  phone can reach.
+
+### Added
+
+- The server sends the Marrow icon and its guide link when an AI app
+  connects, so apps that show a server icon no longer show a placeholder.
+
 ## 0.4.5 (2026-12)
 
 A security and Docker update, ready for Marrow 1.8. Nothing changes in how

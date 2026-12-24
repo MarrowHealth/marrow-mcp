@@ -27,7 +27,7 @@ Full reference: <https://marrowhealthapp.com/automations>.
 |---|---|
 | Home Assistant | [home-assistant.md](home-assistant.md): webhook trigger, template sensors |
 | n8n | [n8n.md](n8n.md): importable workflow, Webhook then Edit Fields |
-| Google Sheets | [apps-script.md](apps-script.md): an Apps Script web app that appends rows |
+| Google Sheets | [apps-script.md](apps-script.md): daily JSON rows keyed by metric and day |
 | InfluxDB 2 or 3 | [influxdb.md](influxdb.md): a 30-line bridge to line protocol, or Telegraf |
 
 Three rules keep any receiver robust: answer 2xx fast and do the work after,
@@ -38,3 +38,9 @@ For a finished project on top of the InfluxDB recipe (every automation kind,
 Grafana dashboard, Docker Compose, demo data), see
 [Body Ops](https://github.com/MarrowHealth/built-with-marrow/tree/main/projects/body-ops)
 in Built with Marrow.
+
+### Retrying a webhook
+
+Newer Marrow clients add an `Idempotency-Key` header to data requests. An identical retry to the same destination carries the same key until success. A changed body or the next successful delivery cycle gets a different key. A custom header with this name takes precedence.
+
+Authenticate the request first. For a SQLite receiver, [this example](webhook_receipts.py) commits a receipt with the write. Return success for both a new write and an identical replay. Keep receipts for at least your retry horizon and remove them when deleting a destination. For older clients without a key, preserve your existing record upserts. Use a unique record identifier, or metric and date for a daily total. Those upserts are still needed when the next batch overlaps a previous one. An append-only receiver that ignores the header can write duplicates.

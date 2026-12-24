@@ -9,6 +9,7 @@ keeps saying "Server running" for it.
 
     python3 tests/reads_check.py
 """
+import base64
 import json
 import sys
 import tempfile
@@ -69,9 +70,18 @@ http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize",
      {"Authorization": "Bearer wrong"})
 check("a refused call notes nothing", http("GET", base + "/reads", None, app)[1]["clients"] == {})
 
-http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                             "params": {"protocolVersion": ms.PROTOCOL_VERSION,
-                                        "clientInfo": {"name": "Zed", "version": "0.190"}}}, ai)
+_, init = http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                      "params": {"protocolVersion": ms.PROTOCOL_VERSION,
+                                                 "clientInfo": {"name": "Zed", "version": "0.190"}}}, ai)
+info = init["result"]["serverInfo"]
+icon = (info.get("icons") or [{}])[0]
+png = base64.b64decode(icon.get("src", "").partition("base64,")[2])
+check("initialize carries the Marrow icon as an inline 96 px PNG",
+      len(info.get("icons", [])) == 1 and icon.get("src", "").startswith("data:image/png;base64,")
+      and icon.get("mimeType") == "image/png" and icon.get("sizes") == ["96x96"]
+      and png[:8] == b"\x89PNG\r\n\x1a\n" and int.from_bytes(png[16:20], "big") == 96
+      and int.from_bytes(png[20:24], "big") == 96 and info.get("websiteUrl") == "https://marrowhealthapp.com/mcp",
+      str({k: v for k, v in info.items() if k != "icons"}))
 r = http("GET", base + "/reads", None, app)[1]
 check("initialize notes the client by name", set(r["clients"]) == {"Zed"} and r["last"], str(r))
 

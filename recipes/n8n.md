@@ -29,9 +29,9 @@ Import this workflow (three-dot menu, Import from File, or paste it):
         "assignments": {
           "assignments": [
             { "id": "a1", "name": "day", "type": "string",
-              "value": "={{ $json.body.data.metrics[0].data.at(-1).date }}" },
+              "value": "={{ ($json.body.rows?.filter(r => r.metric === 'step_count').map(r => ({date:r.date,qty:r.value})) ?? $json.body.data?.metrics?.find(m => m.name === 'step_count')?.data ?? []).filter(r => r.date && Number.isFinite(r.qty)).sort((a,b) => a.date.localeCompare(b.date)).at(-1)?.date ?? null }}" },
             { "id": "a2", "name": "steps", "type": "number",
-              "value": "={{ $json.body.data.metrics.find(m => m.name === 'step_count')?.data.at(-1)?.qty ?? null }}" },
+              "value": "={{ ($json.body.rows?.filter(r => r.metric === 'step_count').map(r => ({date:r.date,qty:r.value})) ?? $json.body.data?.metrics?.find(m => m.name === 'step_count')?.data ?? []).filter(r => r.date && Number.isFinite(r.qty)).sort((a,b) => a.date.localeCompare(b.date)).at(-1)?.qty ?? null }}" },
             { "id": "a3", "name": "received_at", "type": "string",
               "value": "={{ $now.toISO() }}" }
           ]
@@ -62,8 +62,12 @@ Steps:
 3. Publish the workflow and paste the Production URL
    (`https://<n8n-host>/webhook/marrow-health`, not `/webhook-test/`) into
    Marrow. Production runs show under Executions, not in the editor.
-4. For one item per metric, insert a Split Out node on `body.data.metrics`
-   after the Webhook.
+4. Pick daily health metrics in JSON, with steps selected. Rows and Nested
+   both work. The fields use the same latest dated step reading. Without
+   one both fields are null. Filter those items out before saving anything.
+5. To process every record, use Split Out on body.rows for Rows or on
+   body.data.metrics and then data for Nested. Use metric and date as the
+   destination key so a repeat updates the same day.
 
 The payload sits at `$json.body`. Sources: the n8n Webhook node docs and
 the Webhook and Set node sources (Webhook up to 2.2, Set up to 3.5),
