@@ -273,10 +273,10 @@ def run(label, ms):
             result = doc.get("result", {}) if st == 200 else {}
             if result.get("isError"):
                 # Only a refusal written for the AI is fine here (a metric
-                # this empty mirror has never seen).
+                # this empty mirror has not been sent yet).
                 text = result["content"][0]["text"]
                 check(f"{t['name']}: no data is refused in words, not a fault",
-                      "unknown metric" in text, text[:120])
+                      "nothing is here yet" in text, text[:120])
                 continue
             sc = result.get("structuredContent")
             wrong = conforms(sc, t["outputSchema"]) if isinstance(sc, dict) else "no structuredContent"

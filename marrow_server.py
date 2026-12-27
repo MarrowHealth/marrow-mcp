@@ -64,11 +64,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.6"
+__version__ = "0.4.7"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def real_day(text):
+    """Whether this is a day of the calendar, as YYYY-MM-DD. 2026-02-30 has
+    the shape of one, and once stored it stopped every tool that counts
+    back from it. The first and last year are out for the same reason."""
+    text = str(text)
+    if not DAY_RE.match(text):
+        return False
+    try:
+        return 1 < date.fromisoformat(text).year < 9999
+    except ValueError:
+        return False
+
+# The same question for a day column.
+REAL_DAY = "day=date(day) AND day BETWEEN '0002' AND '9999'"
+
+
 
 # App stream key -> Apple-native type. `scale` converts wire value back to
 # Apple-native storage (the one that matters: SpO2 travels as 97, stores as
@@ -533,6 +551,14 @@ WB_UPDATE = ("The version of Marrow on the phone cannot do that yet. Update "
              "Marrow, open it once, and try again.")
 WB_QUEUE_FULL = ("Too many entries are waiting for the phone. Open Marrow so "
                  "it can catch up, then try again.")
+COPY_FRESH = 3600          # the first copy counts as still arriving this long
+COPY_MISSING_NOTE = ("None of this person's health data has arrived from their phone "
+                     "yet, so an empty answer here does not mean they have none. Ask "
+                     "them to open Marrow on their phone and keep it open. The first "
+                     "copy can take half an hour or more.")
+COPY_STARTED_NOTE = ("Marrow recently started a history copy from the phone. "
+                     "Older days may still be arriving. If something looks "
+                     "missing, try again in a few minutes.")
 WB_HOURLY = "Too many entries in the last hour. Try again later."
 WB_NO_ENTRY = ("No entry with that id. nutrition_log lists every food entry "
                "with its id. metric_samples lists the weight and water you "
@@ -590,6 +616,71 @@ STRETCH_GAP = 5 * 60  # a source's records this close are one stretch
 STRETCH = 60 * 60     # a stretch is compared for at most this long
 
 
+def _rhythm(starts):
+    """The step between a source's records, when most of them keep it
+    (SourceRules.rhythm). `starts` in order."""
+    steps = sorted(b - a for a, b in zip(starts, starts[1:]) if b - a > 0)
+    if len(steps) < 8:
+        return None
+    middle = steps[len(steps) // 2]
+    near = sum(1 for s in steps if abs(s - middle) <= middle * 0.2)
+    return middle if near >= len(steps) * 0.7 else None
+
+
+def _skipping_rhythm(starts):
+    """The step of a source that leaves out the blocks with nothing in them
+    (SourceRules.skippingRhythm): its shortest common gap, when the others
+    are whole multiples of it. A gap of over an hour says nothing, the
+    device may have been off."""
+    steps = sorted(b - a for a, b in zip(starts, starts[1:]) if 0 < b - a <= 3600)
+    if len(steps) < 8:
+        return None
+    common = max(3, (len(steps) + 9) // 10)
+    for shortest in steps:
+        alike = [s for s in steps if abs(s - shortest) <= shortest * 0.1]
+        if len(alike) >= common:
+            step = alike[len(alike) // 2]
+            near = sum(1 for s in steps if _keeps(step, s))
+            return step if near >= len(steps) * 0.9 else None
+    return None
+
+
+def _keeps(step, gap):
+    """Whether a gap is a whole number of steps, give or take a tenth of one."""
+    return abs(gap - max(1, round(gap / step)) * step) <= step * 0.1
+
+
+def _rests(records):
+    """How far each record stands for its source: past its end only where a
+    rest follows (DailyMath.rest). A short record of a source with a rhythm
+    reaches to its next one, when that is on time and the rest is no longer
+    than the record. A longer gap is time the device was off, and stays
+    open. Only a source that leaves out its empty blocks has longer ones
+    while it is worn: before such a gap a record stands for its own step,
+    no more. `records` sorted as larger_amount sorts them. Gives a list of
+    `until`, one per record."""
+    until = [r[2] for r in records]
+    by_source = defaultdict(list)
+    for i, r in enumerate(records):
+        if r[2] - r[1] <= SHORT:
+            by_source[r[0]].append(i)
+    for own in by_source.values():
+        starts = [records[i][1] for i in own]
+        even = _rhythm(starts)
+        step = _skipping_rhythm(starts) if even is None else even
+        if step is None:
+            continue
+        for i, nxt in zip(own, own[1:]):
+            _, start, end, _ = records[i]
+            at = records[nxt][1]
+            if at > end and at - end <= end - start and at - start <= min(step * 1.25, SHORT):
+                until[i] = at
+            elif (even is None and at - start <= STRETCH and _keeps(step, at - start)
+                    and 0 < start + step - end <= end - start and step <= SHORT):
+                until[i] = min(at, start + step)
+    return until
+
+
 def larger_amount(records):
     """One day's total from records (source, start, end, value), in seconds.
 
@@ -609,12 +700,19 @@ def larger_amount(records):
        records of other sources already counted in its time, one that
        reaches out of it by its share.
 
+    A source that keeps a rhythm (a ring that writes five minutes every six)
+    was there in the rests between its records too (_rests): a phone's record
+    that falls into one is the same walk and adds only what it has beyond the
+    ring's (app 1.9). So was one that leaves out the blocks with nothing in
+    them (_skipping_rhythm).
+
     A record without length keeps the old rule: inside counted time it is
     dropped. One source gives its plain sum. Whole numbers give a whole
     number. The order the records come in does not matter.
 
     The Swift port is DailyMath.largerAmount. The cases both must pass:
-    ios/CoreTests/source_rule_cases.json."""
+    tests/source_rule_cases.json and tests/source_rule_rests.json, copies of
+    the app's own (ios/CoreTests)."""
     records = sorted(records, key=lambda r: (r[1], r[2], r[3], r[0]))
     counts = defaultdict(int)
     for r in records:
@@ -622,14 +720,15 @@ def larger_amount(records):
     if len(counts) < 2:
         return sum(r[3] for r in records)
     order = sorted(counts, key=lambda s: (-counts[s], _rank(s), s))
+    until = _rests(records)
 
-    counted = []   # (start, end, amount, source), by start
+    counted = []   # (start, end, amount, source, until), by start
     total = 0.0
     for source in order:
         starts = [c[0] for c in counted]
         left = [c[2] for c in counted]
         copies = defaultdict(int)
-        for start, end, amount, _ in counted:
+        for start, end, amount, _, _ in counted:
             if start == end:
                 copies[(start, amount)] += 1
 
@@ -637,56 +736,83 @@ def larger_amount(records):
             i = bisect_left(starts, start - SHORT)
             out = []
             while i < len(counted) and starts[i] < end:
-                if counted[i][1] > start:
+                if counted[i][4] > start:
                     out.append(i)
                 i += 1
             return out
 
-        added, stretch, reach = [], [], 0.0
+        added, stretch, reach, far = [], [], 0.0, 0.0
 
         def close():
-            amount = more = sum(r[3] for r in stretch)
+            amount = more = sum(r[3] for r, _ in stretch)
             if more <= 0:
                 return
-            for i in touched(stretch[0][1], reach):
+            for i in touched(stretch[0][0][1], far):
                 take = min(left[i], more)
                 left[i] -= take
                 more -= take
             if more > 0:
-                added.extend((r[1], r[2], r[3] * more / amount, source) for r in stretch)
+                added.extend((r[1], r[2], r[3] * more / amount, source, u) for r, u in stretch)
 
-        for r in records:
+        for n, r in enumerate(records):
             if r[0] != source or r[2] - r[1] > SHORT:
                 continue
             if r[1] == r[2] and copies[(r[1], r[3])]:
                 copies[(r[1], r[3])] -= 1
                 continue
-            if not touched(r[1], r[2]):
-                added.append((r[1], r[2], r[3], source))
+            if not touched(r[1], until[n]):
+                added.append((r[1], r[2], r[3], source, until[n]))
             elif r[2] > r[1]:
-                if stretch and (r[1] - reach > STRETCH_GAP or r[2] - stretch[0][1] > STRETCH):
+                if stretch and (r[1] - reach > STRETCH_GAP or r[2] - stretch[0][0][1] > STRETCH):
                     close()
                     stretch = []
+                far = max(far, until[n]) if stretch else until[n]
                 reach = max(reach, r[2]) if stretch else r[2]
-                stretch.append(r)
+                stretch.append((r, until[n]))
         if stretch:
             close()
         total += sum(a[2] for a in added)
-        counted = sorted(counted + added)
+        # By start, end, amount and source. `until` must not decide the order.
+        counted = sorted(counted + added, key=lambda c: (c[0], c[1], c[2], c[3]))
 
     place = {s: i for i, s in enumerate(order)}
     for r in sorted((r for r in records if r[2] - r[1] > SHORT),
                     key=lambda r: (r[2] - r[1], place[r[0]], r[1], r[3])):
         source, start, end, more = r
-        for s, e, amount, other in counted:
+        for s, e, amount, other, _ in counted:
             if other != source and s < end and e > start:
                 more -= amount * ((min(e, end) - max(s, start)) / (e - s) if e > s else 1)
         if more > 0:
             total += more
-            counted.append((start, end, more, source))
+            counted.append((start, end, more, source, end))
     if all(r[3] == int(r[3]) for r in records):
         total = float(int(total + 0.5))
     return total
+
+
+# sqlite3 releases and reacquires the GIL for every row. Concurrent
+# dense scans on independent copies otherwise spend most of their time
+# contending for it. Coordinate only the fetch of a small batch. Never
+# hold the gate during overlap math or wait indefinitely for a slow disk.
+_interval_fetch = threading.Lock()
+
+
+def _interval_batches(cursor):
+    size, timeout = 512, 0.25
+    wait = timeout
+    while True:
+        acquired = _interval_fetch.acquire(timeout=wait)
+        try:
+            batch = cursor.fetchmany(size)
+        finally:
+            if acquired:
+                _interval_fetch.release()
+        # If another fetch stalls, keep reading independently. Only wait
+        # again after we have seen the gate open.
+        wait = timeout if acquired else 0
+        yield from batch
+        if len(batch) < size:
+            return
 
 
 def activity_totals(rows):
@@ -902,6 +1028,23 @@ def _med_kind(value):
 SET_KINDS = ("work", "warmup", "failure", "drop")
 
 
+# ConnectCopy may deliver only verified day values for a quantity when
+# all the user's readings predate its raw sample window. Only recognise
+# declared HealthKit quantities here. Other daily keys (labs, direct
+# sources, derived values) keep their own visibility and naming rules.
+_DAY_QUANTITIES = (CUMULATIVE_TYPES | set(PERCENT_TYPES) | set(APP_KEYS.values())
+                   | {t for t, _ in KEYMAP.values()}
+                   | {"HKQuantityTypeIdentifier" + name for name in (
+                       "WalkingSpeed", "WalkingStepLength", "PhysicalEffort",
+                       "HeadphoneAudioExposure", "EnvironmentalAudioExposure",
+                       "RunningPower", "RunningSpeed", "RunningStrideLength",
+                       "RunningVerticalOscillation", "CyclingPower", "CyclingSpeed",
+                       "CyclingCadence")})
+_DAY_ALIASES = {k: t for t in _DAY_QUANTITIES for k in app_keys(t)}
+_DAY_VALID = (REAL_DAY + " AND value BETWEEN -1.7976931348623157e308 "
+              "AND 1.7976931348623157e308")
+
+
 class Mirror:
     def __init__(self, data_dir):
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -1025,6 +1168,8 @@ class Mirror:
             entries = payload.get("entries") or []
             if not DAY_RE.match(day) or not isinstance(entries, list):
                 raise ValueError("diary_day needs day (YYYY-MM-DD) and entries")
+            if not real_day(day):
+                raise ValueError(f"diary_day: {day} is not a real date")
             cur = self.conn.cursor()
             # Sequence numbers belong to an installation. Old clients without
             # this optional identifier and new installs keep working after a reset.
@@ -1120,7 +1265,7 @@ class Mirror:
             n_days = ignored = 0
             for day, doses in days_map.items():
                 day = str(day)
-                if not DAY_RE.match(day) or not isinstance(doses, list):
+                if not real_day(day) or not isinstance(doses, list):
                     ignored += 1
                     continue
                 cur.execute("DELETE FROM med_doses WHERE day=?", (day,))
@@ -1170,7 +1315,7 @@ class Mirror:
             cur = self.conn.cursor()
             n = 0
             for day, v in days_map.items():
-                if (not DAY_RE.match(str(day)) or isinstance(v, bool)
+                if (not real_day(day) or isinstance(v, bool)
                         or not isinstance(v, (int, float))
                         or not -1.7976931348623157e308 <= v <= 1.7976931348623157e308):
                     continue
@@ -1430,6 +1575,27 @@ class Mirror:
         return {"status": "ok", "added": n_add, "deleted": n_del,
                 "ignored": n_ignored}
 
+    def has_data(self):
+        return any(self.conn.execute(f"SELECT EXISTS(SELECT 1 FROM {t})").fetchone()[0]
+                   for t in ("records", "workouts", "strength_sets", "diary",
+                             "daily_verified", "med_items", "med_doses"))
+
+    def copy_note(self):
+        """A line for the AI while the first copy is not here or still
+        arriving, else None. No phone says when its copy to a server like
+        this one starts or ends, so it goes by what this server knows: that
+        nothing is here, or that the first push came less than an hour ago
+        (as long as the hosted copy says it)."""
+        if not self.has_data():
+            return COPY_MISSING_NOTE
+        first = self.conn.execute(
+            "SELECT ts FROM ingest_log ORDER BY rowid LIMIT 1").fetchone()
+        try:
+            age = time.time() - datetime.fromisoformat(first[0]).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        return COPY_STARTED_NOTE if abs(age) < COPY_FRESH else None
+
     def status(self):
         c = self.conn
         total, days, lo, hi = c.execute(
@@ -1559,6 +1725,8 @@ class Mirror:
                 "AND state NOT IN ('cancelled','undone') "
                 "ORDER BY created DESC LIMIT 1",
                 (idem, now - WB_DEDUP_S)).fetchone()
+            if row and kind in ("edit", "targets") and self._changed_since(row[0], kind, payload, now):
+                row = None
         if row:
             self.conn.commit()
             return {"id": row[0], "state": row[1], "duplicate": True}
@@ -1574,6 +1742,21 @@ class Mirror:
             (wid, kind, body, str(client or "Your AI")[:60], now, idem))
         self.conn.commit()
         return {"id": wid, "state": "queued", "duplicate": False}
+
+    def _changed_since(self, wid, kind, payload, now):
+        """Whether the same entry (or the targets) got another change after
+        this one. An edit sets a value, so 300, 350, 300 is three changes
+        and only the same one twice in a row is a repeat. What adds
+        something new (a meal, a glass of water) is compared with every
+        call of the last two minutes, as always: two sent together and both
+        sent again must not add up."""
+        for other, text in self.conn.execute(
+                "SELECT id, payload FROM inbox WHERE kind=? AND created>? "
+                "AND state NOT IN ('cancelled','undone') "
+                "ORDER BY created DESC, rowid DESC", (kind, now - WB_DEDUP_S)):
+            if kind == "targets" or json.loads(text).get("entry_id") == payload.get("entry_id"):
+                return other != wid
+        return False
 
     def inbox_items(self, limit=WB_INBOX_PAGE):
         """What the phone still has to apply, oldest first."""
@@ -1846,6 +2029,8 @@ class Mirror:
         seen = {}
         for k, v in self.conn.execute(
                 "SELECT k, v FROM wb_state WHERE k LIKE 'diary_day:%'"):
+            if not real_day(k[10:]):
+                continue             # stored before such a day was refused
             try:
                 seen[k[10:]] = float(v)
             except (TypeError, ValueError):
@@ -1945,12 +2130,36 @@ class Mirror:
         # Garmin) arrives as day values only, never raw rows. Each is its
         # own metric beside Apple Health's (polar_steps is not step_count),
         # so nothing here adds one to the other. The count is days.
+        only_days = set()
         for t, unit, n, lo, hi in self.conn.execute(
                 "SELECT type, MAX(unit), COUNT(*), MIN(day), MAX(day) "
                 "FROM daily_verified GROUP BY type ORDER BY 3 DESC").fetchall():
-            if is_source_key(t):
+            if t in _DAY_ALIASES:
+                only_days.add(_DAY_ALIASES[t])
+            elif is_source_key(t):
+                if not (real_day(lo) and real_day(hi)):
+                    n, lo, hi = self._real_span([t])
+                    if not n:
+                        continue
                 out.append((t, unit, n, lo, hi))
+        # One entry per quantity even if a previous app version used a
+        # different alias. Count actual samples only, never one per day.
+        seen = {row[0] for row in out}
+        for t in sorted(only_days - seen):
+            keys = sorted(app_keys(t))
+            unit, lo, hi = self.conn.execute(
+                "SELECT MAX(unit), MIN(day), MAX(day) FROM daily_verified "
+                f"WHERE type IN ({','.join('?' * len(keys))}) AND {_DAY_VALID}", keys).fetchone()
+            if lo and real_day(lo) and real_day(hi):
+                out.append((t, unit, 0, lo, hi))
         return out
+
+    def _real_span(self, keys):
+        """(days, first, last) of the phone's day values under these keys,
+        without a day no calendar has."""
+        return self.conn.execute(
+            "SELECT COUNT(*), MIN(day), MAX(day) FROM daily_verified "
+            f"WHERE type IN ({','.join('?' * len(keys))}) AND {REAL_DAY}", keys).fetchone()
 
     def resolve(self, key):
         # The app's own keys work too (an agent moved from the phone's MCP
@@ -1960,6 +2169,13 @@ class Mirror:
         for (t,) in self.conn.execute("SELECT DISTINCT type FROM records"):
             if t == key or short_key(t) == key:
                 return t
+        quantity = key if key in _DAY_QUANTITIES else _DAY_ALIASES.get(key)
+        if quantity:
+            keys = sorted(app_keys(quantity))
+            if self.conn.execute(
+                    f"SELECT 1 FROM daily_verified WHERE type IN ({','.join('?' * len(keys))}) "
+                    f"AND {_DAY_VALID} LIMIT 1", keys).fetchone():
+                return quantity
         if is_source_key(key) and self.conn.execute(
                 "SELECT 1 FROM daily_verified WHERE type=? LIMIT 1", (key,)).fetchone():
             return key
@@ -1989,7 +2205,58 @@ class Mirror:
         return {day: v for day, v in self.conn.execute(
             f"SELECT day, value FROM daily_verified WHERE type IN ({marks}) "
             "AND day>=? AND day<=?", (*sorted(keys), floor, ceil))
-            if isinstance(v, (int, float)) and math.isfinite(v)}
+            if isinstance(v, (int, float)) and math.isfinite(v) and real_day(day)}
+
+    def _activity_daily(self, apple_type, floor, ceil):
+        """Automatic movement totals. The phone wins, including verified zero."""
+        totals = self.verified(apple_type, floor, ceil)
+        # Read just the (type, day) index first when the phone scored days.
+        # Bound the SQL parameter count even for a long self-hosted history.
+        def batches(days):
+            for start in range(0, len(days), 128):
+                group = days[start:start + 128]
+                yield "day IN (" + ",".join("?" * len(group)) + ")", (apple_type, *group)
+
+        if totals:
+            days = self.conn.execute(
+                "SELECT DISTINCT day FROM records WHERE type=? AND day BETWEEN ? AND ? ORDER BY day",
+                (apple_type, floor, ceil))
+            windows = batches([day for day, in days if day not in totals])
+        else:
+            windows = [("day BETWEEN ? AND ?", (apple_type, floor, ceil))]
+
+        # larger_amount simply adds one source. Only take that shortcut
+        # for exact nonnegative integers (9M * 1B < 2**53) and known
+        # instants. Legacy timestamps may be unparseable and skipped.
+        where = ("FROM records WHERE type=? AND num BETWEEN -1.7976931348623157e308 "
+                 "AND 1.7976931348623157e308 AND ")
+        slow = []
+        for window, params in windows:
+            groups = self.conn.execute(
+                "SELECT day, MIN(COALESCE(source_name,'')), MAX(COALESCE(source_name,'')), "
+                "MIN(typeof(zoned_start_us)='integer' AND num BETWEEN 0 AND 1000000000 "
+                "AND num=CAST(num AS INTEGER)), COUNT(*), TOTAL(num) "
+                + where + window + " GROUP BY day", params)
+            for day, low, high, whole, count, amount in groups:
+                if low == high and whole and count <= 9000000:
+                    totals[day] = amount
+                else:
+                    slow.append(day)
+
+        # Keep the original streaming rule for overlapping sources, legacy
+        # timestamps, fractional distances and all other ambiguous days.
+        def intervals():
+            for window, params in batches(slow):
+                rows = self.conn.execute(
+                    "SELECT day,source_name,start_date,end_date,num,zoned_start_us,zoned_end_us "
+                    + where + window + " ORDER BY day", params)
+                for day, src, start, end, n, us, ue in _interval_batches(rows):
+                    a = us / 1e6 if us is not None else _epoch(start)
+                    b = ue / 1e6 if ue is not None else _epoch(end)
+                    if a is not None:
+                        yield day, src, a, b if b is not None else a, n
+        totals.update(activity_totals(intervals()))
+        return sorted(totals.items())
 
     def daily(self, apple_type, days, floor=None, ceil=None):
         floor, ceil = self._floor(days, floor), ceil or self.FAR
@@ -2008,21 +2275,7 @@ class Mirror:
                     per[source] = per.get(source, 0) + num
             rows = sorted((day, max(per.values())) for day, per in totals.items())
         elif apple_type in CUMULATIVE_TYPES and counts_larger(apple_type):
-            # A verified daily_series wins. In its absence disjoint sources
-            # both count, and overlapping activity contributes only once.
-            verified = self.verified(apple_type, floor, ceil)
-            def intervals():
-                for day, src, start, end, n, us, ue in self.conn.execute(
-                        "SELECT day,source_name,start_date,end_date,num,zoned_start_us,zoned_end_us "
-                        "FROM records WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL AND num BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 "
-                        "ORDER BY day", (apple_type, floor, ceil)):
-                    if day in verified:
-                        continue
-                    a = us / 1e6 if us is not None else _epoch(start)
-                    b = ue / 1e6 if ue is not None else _epoch(end)
-                    if a is not None:
-                        yield day, src, a, b if b is not None else a, n
-            return sorted(list(activity_totals(intervals())) + list(verified.items()))
+            return self._activity_daily(apple_type, floor, ceil)
         elif apple_type in CUMULATIVE_TYPES:
             # Phone and watch both record the same walk. A flat SUM
             # double-counts (observed +35% on steps). Per-source day totals,
@@ -2157,6 +2410,8 @@ class Mirror:
             for entry, day, logged, kcal, protein, carbs, fat, extra in self.conn.execute(
                     "SELECT entry_id, day, logged_at, kcal, protein, carbs, fat, extra "
                     "FROM diary"):
+                if not real_day(day):
+                    continue         # stored before such a day was refused
                 try:
                     nutrients = json.loads(extra) if extra and extra != "{}" else {}
                 except ValueError:
@@ -2401,7 +2656,7 @@ class Mirror:
         removed = self._removed_not_pushed()
         for (day, meal, name, grams, kcal, protein, carbs, fat,
              logged, extra, _entry) in rows:
-            if _entry in removed:
+            if _entry in removed or not real_day(day):
                 continue
             e = {"id": _entry, "meal": meal, "name": name, "kcal": kcal,
                  "protein_g": protein, "carbs_g": carbs, "fat_g": fat}
@@ -2507,6 +2762,8 @@ class Mirror:
         for day, clock, name, dose, kind in self.conn.execute(
                 "SELECT day, time, name, dose, kind FROM med_doses "
                 "WHERE day>=? AND day<=? ORDER BY taken_at, dose_id", (floor, ceil)):
+            if not real_day(day):
+                continue
             doses.append({"date": day, "time": clock or "", "name": name,
                           "dose": dose or "", "kind": kind or "medication"})
             daily.setdefault(day, []).append(f"{name} ({dose})" if dose else name)
@@ -4311,6 +4568,23 @@ def metric_unit(mirror, key):
     return row[0] if row else ""
 
 
+def _unit(mirror, t):
+    """{"unit": ...} for a metric's values as the tools give them. Nothing
+    when it is not known, and nothing for a type whose value is a word."""
+    if t in PERCENT_TYPES:
+        return {"unit": "%"}
+    if not (t.startswith("HKQuantityType") or is_source_key(t)):
+        return {}
+    unit = metric_unit(mirror, t)
+    if not unit:
+        keys = sorted(app_keys(t))
+        row = mirror.conn.execute(
+            f"SELECT unit FROM daily_verified WHERE type IN ({','.join('?' * len(keys))}) "
+            "AND unit!='' LIMIT 1", keys).fetchone()
+        unit = row[0] if row else ""
+    return {"unit": unit} if unit else {}
+
+
 def baseline_of(mirror, key, series, day, window):
     days = sorted(series)
     latest = days[-1]
@@ -4415,7 +4689,7 @@ def what_changed(mirror, args):
         marks = ",".join("?" * len(removed))
         rows = mirror.conn.execute(
             "SELECT day, SUM(kcal), SUM(protein) FROM diary WHERE day>=? AND day<=? "
-            f"AND entry_id NOT IN ({marks}) GROUP BY day",
+            f"AND {REAL_DAY} AND entry_id NOT IN ({marks}) GROUP BY day",
             (lo, hi, *sorted(removed))).fetchall()
         return {"days_logged": len(rows),
                 "kcal_per_logged_day": _r(statistics.fmean([r[1] or 0 for r in rows]))
@@ -4533,9 +4807,9 @@ def data_quality(mirror, args):
                     if counts_larger(t) else "the richest source wins each day")
             issues.append(f"{key} comes from {len(sources)} sources, {rule}")
     d_days, d_last, d_n = mirror.conn.execute(
-        "SELECT COUNT(DISTINCT day), MAX(day), COUNT(*) FROM diary WHERE day>=?",
+        "SELECT COUNT(DISTINCT day), MAX(day), COUNT(*) FROM diary WHERE day>=? AND " + REAL_DAY,
         (floor,)).fetchone()
-    d_last_any = mirror.conn.execute("SELECT MAX(day) FROM diary").fetchone()[0]
+    d_last_any = mirror.conn.execute("SELECT MAX(day) FROM diary WHERE " + REAL_DAY).fetchone()[0]
     diary = {"days_logged": d_days, "entries": d_n, "latest_day": d_last or d_last_any,
              "coverage_pct": round(d_days * 100 / days)}
     if d_last_any and d_days < days * 0.5:
@@ -4699,7 +4973,8 @@ def daily_brief(mirror, args):
         flags.append(f"{_plain(key).capitalize()} has not synced since {last}")
     st = mirror.status()
     return {"day": day, "is_today": day == today,
-            "as_of": mirror.local_now().strftime("%Y-%m-%d %H:%M") + " phone time",
+            "as_of": mirror.local_now().strftime("%Y-%m-%d %H:%M")
+                     + (" phone time" if mirror.device().get("tz_offset_seconds") is not None else " UTC"),
             "metrics": metrics, "food": food, "water": water, "sleep": sleep,
             "training": training, "mood": mood,
             "targets": ({"mode": targets.get("mode"), "progress": progress}
@@ -4711,7 +4986,8 @@ def daily_brief(mirror, args):
             "how_to_read": HOW_TO_READ}
 
 
-def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
+def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None, copying=None):
+    """`copying`: the line for the AI while the first copy is still arriving."""
     if name in WRITE_TOOL_NAMES or name == "pending_entries":
         return call_write_tool(mirror, name, args, client, on_queued, max_ids)
     if name == "targets":
@@ -4774,7 +5050,15 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
     if name in ("metric_daily", "metric_samples"):
         if args.get("metric") in (None, ""):
             raise ValueError("metric is required: pass a key from list_metrics")
+        if name == "metric_daily" and args["metric"] == "sleep_hours":
+            # Use the same wake-day rule as health_summary, including naps.
+            days, lo, hi = window(30, 400)
+            nights = mirror.sleep(days, floor=lo, ceil=hi)
+            return {"metric": "sleep_hours", "unit": "h",
+                    "days": {n["night"]: n["asleep_hours"] for n in nights}}
         t = mirror.resolve(str(args["metric"]))
+        if not t and copying:
+            raise ValueError(f"nothing is here yet for {str(args['metric'])[:80]}. {copying}")
         if not t:
             raise ValueError(f"unknown metric: {args.get('metric')} "
                              "(see list_metrics)")
@@ -4786,15 +5070,17 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None):
             return {"metric": short_key(t),
                     "days": {d: round(v, 3)
                              for d, v in mirror.daily(t, days, floor=lo, ceil=hi)
-                             if v is not None and math.isfinite(v)}}
+                             if v is not None and math.isfinite(v)},
+                    **_unit(mirror, t)}
         days, lo, hi = window(7, 400)
         before = args.get("before")
         before = str(before)[:128] if before not in (None, "") else None
         rows = mirror.samples(t, days, clamp("limit", 200, 1000),
                               floor=lo, ceil=hi, before=before, cursors=True)
+        unit = _unit(mirror, t)
         # A weight or water row an AI logged carries its entry id.
         return [{"start": s, "end": e,
-                 "value": num if num is not None else v, "source": ai_source_label(src),
+                 "value": num if num is not None else v, **unit, "source": ai_source_label(src),
                  **({"id": entry} if entry else {}),
                  **({"cursor": cursor} if cursor else {})}
                 for s, e, v, num, src, entry, cursor in rows]
@@ -5243,9 +5529,13 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None)
                         raise ValueError("arguments must be an object")
                     reads.note()
                     with lock:
+                        copying = mirror.copy_note()
                         payload = call_tool(mirror, str(name or ""),
-                                            tool_args, client="Your AI")
+                                            tool_args, client="Your AI", copying=copying)
                     result = tool_result(payload)
+                    if copying:
+                        # Beside the data, never into it, like Garmin's words.
+                        result["content"].append({"type": "text", "text": copying})
                     if isinstance(payload, (list, dict)) and not payload:
                         outcome = "empty"
                 else:

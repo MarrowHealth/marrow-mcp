@@ -281,6 +281,10 @@ class Rig:
                    "days": {"2026-11-04": 9050}}, added=1)
         self.push(POISON_STEP)
         self.push(POISON_WORKOUT)
+        # A server of some weeks. A new one adds a line about its first copy
+        # to every answer (audit_19_check.py).
+        self.mirror.conn.execute("UPDATE ingest_log SET ts='2026-11-10T08:00:00'")
+        self.mirror.conn.commit()
 
 
 _RIGS = {}
@@ -411,7 +415,8 @@ class DialogueCases:
     def test_steps_one_device_day_total(self):
         got = self.read("metric_daily", {"metric": "step_count",
                                          "from": "2026-11-03", "to": "2026-11-03"})
-        self.assertEqual(got, {"metric": "step_count", "days": {"2026-11-03": 7100}})
+        self.assertEqual(got, {"metric": "step_count", "unit": "count",
+                               "days": {"2026-11-03": 7100}})
 
     def test_steps_two_devices_same_walk_counted_once(self):
         got = self.read("metric_daily", {"metric": "step_count",
@@ -449,7 +454,7 @@ class DialogueCases:
         result = ask(self.rig, "metric_daily", {
             "metric": "garmin_steps", "from": "2026-11-04", "to": "2026-11-04"})
         self.assertEqual(data_of(result),
-                         {"metric": "garmin_steps", "days": {"2026-11-04": 9050}})
+                         {"metric": "garmin_steps", "unit": "count", "days": {"2026-11-04": 9050}})
         self.assertIn(self.ms.GARMIN_AI_LINE, texts(result)[-1])
         self.assertEqual(len(result["content"]), 2)
         refused = error_of(ask(self.rig, "metric_samples", {

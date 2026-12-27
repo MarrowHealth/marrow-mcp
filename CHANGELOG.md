@@ -3,6 +3,24 @@
 Earlier releases are described on the
 [GitHub releases page](https://github.com/MarrowHealth/marrow-mcp/releases).
 
+## 0.4.7 (2026-12)
+
+- Daily activity queries skip work for days already verified by the phone.
+  Concurrent reads of steps, distance and active energy are faster on large
+  histories. Older timestamps and overlapping sources keep interval handling.
+- Step totals account for short gaps in regularly spaced device readings.
+  Totals may change where a second device counted the same movement.
+- Daily summaries can find older totals even when no raw samples remain.
+  Daily and sample results include units when known. Ask for sleep hours
+  by wake day with `metric_daily` and `sleep_hours`.
+- The server explains when the first phone sync is still arriving and
+  labels UTC until a phone time offset is available.
+- Correcting a meal back to an earlier amount works again. Invalid dates
+  in older diary entries no longer stop summaries.
+
+Keep the same data directory and restart with the same command after
+updating. Your pairing and write settings stay in place.
+
 ## 0.4.6 (2026-12)
 
 A privacy and accuracy update. Nothing changes in how the server is run:

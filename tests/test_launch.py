@@ -1,4 +1,4 @@
-"""Launch acceptance check for the marrow-mcp 0.4.6 candidate.
+"""Launch acceptance check for the marrow-mcp 0.4.7 candidate.
 
 Synthetic data only. No sockets, no requests, no real health records.
 Run from the tests directory:
@@ -281,7 +281,7 @@ class ReadOnlyLogging(LaunchCase):
         self.assertEqual(self.call("pending_entries"), [])
 
     def test_candidate_version(self):
-        self.assertEqual(ms.__version__, "0.4.6")
+        self.assertEqual(ms.__version__, "0.4.7")
 
     def test_queued_is_not_a_delivery_receipt(self):
         self.assertIn("Queued", ms.WB_DELIVERY)
