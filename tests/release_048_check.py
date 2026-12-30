@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Packaging checks for 0.4.7, offline, with made-up values only. No
+"""Packaging checks for 0.4.8, offline, with made-up values only. No
 network, no mirror, no user data.
 
-    python3 tests/release_047_check.py
+    python3 tests/release_048_check.py
 """
 import json
 import math
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import marrow_server as ms  # noqa: E402
 
-WANT = "0.4.7"
+WANT = "0.4.8"
 TITLE = "Marrow Health: self-hosted Apple Health MCP server"
 DESCRIPTION = ("Connect AI to Apple Health, meals and workouts from Marrow "
                "on iPhone. Free, on your own server.")
@@ -68,12 +68,12 @@ def release_versions():
               bool(got) and set(got) == {WANT}, str(got))
     log = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     heads = re.findall(r"(?m)^## (\S+)", log)
-    check("changelog: 0.4.7 is the newest entry, above 0.4.6",
-          heads[:2] == [WANT, "0.4.6"], str(heads[:3]))
-    entry = log.split("## " + WANT, 1)[-1].split("## 0.4.6", 1)[0]
-    for word in ("daily", "sleep", "units", "pairing"):
-        check(f"changelog: the 0.4.7 entry covers {word}", word in entry)
-    check("changelog: no em dash and no semicolon in the 0.4.7 entry",
+    check("changelog: 0.4.8 is the newest entry, above 0.4.7",
+          heads[:2] == [WANT, "0.4.7"], str(heads[:3]))
+    entry = log.split("## " + WANT, 1)[-1].split("## 0.4.7", 1)[0]
+    for word in ("metric", "insulin", "permissions", "pairing"):
+        check(f"changelog: the 0.4.8 entry covers {word}", word in entry)
+    check("changelog: no em dash and no semicolon in the 0.4.8 entry",
           "—" not in entry and ";" not in entry)
 
 
@@ -164,5 +164,5 @@ registry()
 entrypoints()
 privacy()
 numbers()
-print("release 0.4.7 checks: " + ("FAILED" if failures else "passed"))
+print("release 0.4.8 checks: " + ("FAILED" if failures else "passed"))
 sys.exit(1 if failures else 0)

@@ -3,6 +3,12 @@
 Earlier releases are described on the
 [GitHub releases page](https://github.com/MarrowHealth/marrow-mcp/releases).
 
+## 0.4.8 (2026-12-30)
+
+- Recognize more metric names and explain date ranges and permissions.
+- Support insulin logging only when enabled on a compatible phone.
+- Keep existing pairing, tokens and data. Optional local diagnostics stay on your server.
+
 ## 0.4.7 (2026-12)
 
 - Daily activity queries skip work for days already verified by the phone.

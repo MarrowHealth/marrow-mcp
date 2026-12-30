@@ -1,4 +1,4 @@
-"""Launch acceptance check for the marrow-mcp 0.4.7 candidate.
+"""Launch acceptance check for the marrow-mcp 0.4.8 candidate.
 
 Synthetic data only. No sockets, no requests, no real health records.
 Run from the tests directory:
@@ -281,7 +281,7 @@ class ReadOnlyLogging(LaunchCase):
         self.assertEqual(self.call("pending_entries"), [])
 
     def test_candidate_version(self):
-        self.assertEqual(ms.__version__, "0.4.7")
+        self.assertEqual(ms.__version__, "0.4.8")
 
     def test_queued_is_not_a_delivery_receipt(self):
         self.assertIn("Queued", ms.WB_DELIVERY)
@@ -335,7 +335,9 @@ class ReadOnlyLogging(LaunchCase):
         self.mirror.set_device({"write_enabled": True, "kinds": ["water", "undo"],
                                 "tz_offset_seconds": OFFSET})
         names = {t["name"] for t in self.listed()}
-        self.assertTrue(ms.WRITE_TOOL_NAMES <= names)
+        # log_insulin only once the phone says it takes insulin (1.9.1).
+        self.assertTrue(ms.WRITE_TOOL_NAMES - set(ms.OPT_IN_TOOLS) <= names)
+        self.assertFalse(set(ms.OPT_IN_TOOLS) & names)
 
         first = self.call("log_water", {"ml": 250})
         self.assertEqual(first["status"], "queued")

@@ -74,7 +74,8 @@ def reads_and_writes(tmp):
           "medications" not in names(ms.listed_tools(m))
           and "medications" not in names(ms.listed_tools(m, writes=False)))
     check("the rest of the list is as it was",
-          names(ms.listed_tools(m)) == [n for n in names(ms.ANNOTATED_TOOLS) if n != "medications"]
+          names(ms.listed_tools(m)) == [n for n in names(ms.ANNOTATED_TOOLS)
+                                        if n != "medications" and n not in ms.OPT_IN_TOOLS]
           and names(ms.listed_tools(m, writes=False))
           == [n for n in names(ms.ANNOTATED_READ_TOOLS) if n != "medications"])
     empty = ms.call_tool(m, "medications", {})
@@ -89,7 +90,7 @@ def reads_and_writes(tmp):
     check("now the tool is listed, with the reads and with the writes",
           "medications" in names(ms.listed_tools(m))
           and "medications" in names(ms.listed_tools(m, writes=False))
-          and ms.listed_tools(m) == ms.ANNOTATED_TOOLS)
+          and ms.listed_tools(m) == [t for t in ms.ANNOTATED_TOOLS if t["name"] not in ms.OPT_IN_TOOLS])
     tool = next(t for t in ms.ANNOTATED_TOOLS if t["name"] == "medications")
     check("it is a read with a title",
           tool["annotations"]["readOnlyHint"] is True and tool.get("title")

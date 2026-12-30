@@ -280,6 +280,23 @@ it reaches the phone with a push, so an entry lands in seconds.
   server's log the same way.
 - Ingest is idempotent and UUID-keyed, so a replayed batch cannot double-count.
 
+## Reading metrics and checking errors
+
+Use `list_metrics` to find the available keys and their coverage.
+For daily values, individual samples and baselines, you can also use
+`steps`, `HRV` (SDNN), `weight`, `resting HR` or `active calories`.
+Split longer periods into consecutive, non-overlapping ranges within each
+tool's limit. After enabling writes in Marrow, refresh the client's tools
+if it still shows read-only access.
+
+For a temporary breakdown of MCP outcomes, set `MARROW_MCP_COUNT_UNTIL`
+before starting the server. Use a Unix timestamp in seconds within the next
+72 hours. The default is off. The authenticated `/mcp-counts` endpoint
+includes the optional `reliability` array with daily totals by reason.
+These totals stay in memory on your own server. They stop growing at the
+deadline and disappear on restart. Existing lifetime process counters
+continue as before. No results are uploaded.
+
 ## Status
 
 Marrow is on the App Store, iOS 17+, and requires Apple Health.

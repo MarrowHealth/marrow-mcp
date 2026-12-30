@@ -64,7 +64,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY = 32 * 1024 * 1024
@@ -466,8 +466,30 @@ CREATE TABLE IF NOT EXISTS wb_state (
 );
 """
 
+SOURCE_SAMPLES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS source_samples (
+    uuid           TEXT PRIMARY KEY,
+    type           TEXT NOT NULL,
+    unit           TEXT,
+    start_date     TEXT,
+    end_date       TEXT,
+    num            REAL,
+    kind           TEXT,
+    day            TEXT,
+    seen           REAL,
+    zoned_start_us INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_source_samples_type_day ON source_samples (type, day);
+"""
+# Rows of one push and of one key. A minute-by-minute sensor is 1,440 a
+# day: a year of it fits, a runaway sender does not fill the disk.
+# The keys an app sends single records under today (NightscoutData.sampleKeys).
+SOURCE_SAMPLE_KEYS = ("nightscout_glucose", "nightscout_bolus", "nightscout_carbs")
+SOURCE_SAMPLES_PUSH = 20000
+SOURCE_SAMPLES_KEEP = 600000
+
 WRITE_KINDS = ("meal", "water", "weight", "undo", "edit", "delete", "workout",
-               "strength", "sleep", "symptom", "mood", "targets")
+               "strength", "sleep", "symptom", "mood", "targets", "insulin")
 # Not inbox kinds: abilities a newer app adds to an existing kind.
 # "sampleids" (1.7.1): water, weight and body fat an AI logs get entry ids,
 # so they can be undone, edited and deleted like diary rows.
@@ -476,19 +498,91 @@ WRITE_CAPS = ("bodyfat", "setkind", "sampleids")
 NO_UNDO_KINDS = ("undo",)
 # Kinds whose rows are Apple Health samples. Undo works for them once the
 # phone reports entry ids (a phone before 1.7.1 reports none).
-SAMPLE_KINDS = ("water", "weight")
+SAMPLE_KINDS = ("water", "weight", "insulin")
 # The Apple types an AI-written sample row can have, as edit_entry and
 # delete_entry name them.
 SAMPLE_TYPES = {"HKQuantityTypeIdentifierBodyMass": "weight",
                 "HKQuantityTypeIdentifierDietaryWater": "water",
-                "HKQuantityTypeIdentifierBodyFatPercentage": "bodyfat"}
+                "HKQuantityTypeIdentifierBodyFatPercentage": "bodyfat",
+                "HKQuantityTypeIdentifierInsulinDelivery": "insulin"}
 # A row an inbox item made: <inbox id>-<n>. Diary rows of a meal, and since
 # 1.7.1 the samples of a water or weight entry (weight 0, its body fat 1).
 ENTRY_ID_RE = re.compile(r"^(wb_[0-9a-z]{4,40})-(\d{1,2})$")
 WRITE_TOOL_NAMES = frozenset((
     "log_meal", "log_water", "log_weight", "undo_entry", "edit_entry",
     "delete_entry", "log_workout", "log_strength", "log_sleep",
-    "log_symptom", "log_mood", "set_targets"))
+    "log_symptom", "log_mood", "set_targets", "log_insulin"))
+# ---- insulin (app 1.9.1) ----
+# Insulin is medication. The servers keep a record and nothing else: no
+# dose is ever worked out, rounded, suggested or reminded of here.
+INSULIN_TYPE = "HKQuantityTypeIdentifierInsulinDelivery"
+# Apple Health's two delivery reasons (HKInsulinDeliveryReason). A record
+# that carries neither reads as "unknown", never as a guess.
+INSULIN_KINDS = ("basal", "bolus")
+# One entry holds at most this many units. Pens deliver up to 60 or 80
+# units in one injection and a U-100 syringe holds 100, so a larger number
+# in one entry is a slip (60 typed as 600, a glucose value in the units
+# field) far more often than a dose.
+INSULIN_MAX_UNITS = 100
+# The same units and kind again this soon, for a time this close, is taken
+# for a repeated call until the person confirms it was a second dose.
+INSULIN_REPEAT_S = 600
+INSULIN_OFF = ("Insulin entries are not turned on in Marrow, or Apple Health "
+               "does not let Marrow write insulin. The person can turn it on in "
+               "Marrow 1.9.1 or later on iPhone: Connects, AI, What your AI can "
+               "read, Insulin entries. Nothing was logged.")
+INSULIN_ANDROID = ("Insulin entries are not in Marrow for Android yet. Nothing "
+                   "was logged.")
+
+
+INSULIN_OFF_ENTRIES = ("Insulin entries are turned off in Marrow, so an AI may not "
+                       "change, remove or bring back an insulin entry. Nothing was "
+                       "changed. The person can turn on Insulin entries in Marrow "
+                       "1.9.1 or later on iPhone (Connects, AI, What your AI can "
+                       "read, Insulin entries), or remove an entry themselves on "
+                       "the Insulin page in Marrow.")
+INSULIN_ANDROID_ENTRIES = ("Insulin entries are not in Marrow for Android yet. Nothing "
+                           "was changed.")
+
+
+def insulin_off_entries(device):
+    """What an AI is told when it would correct, remove or bring back an
+    insulin entry while the phone does not take insulin entries (decided
+    2026-12-29: with the switch off an AI does not touch them at all)."""
+    return INSULIN_ANDROID_ENTRIES if (device or {}).get("push_platform") == "fcm" else INSULIN_OFF_ENTRIES
+
+
+def insulin_closed(device):
+    """Whether insulin entries are closed to AIs on this phone: writes are
+    on (else the general refusal says so) and it does not list the kind."""
+    device = device or {}
+    return bool(device.get("write_enabled")) and "insulin" not in (device.get("kinds") or [])
+
+
+def insulin_off(device):
+    """What an AI is told when the phone does not take insulin entries. An
+    Android phone has no switch to send the person to."""
+    return INSULIN_ANDROID if (device or {}).get("push_platform") == "fcm" else INSULIN_OFF
+
+
+def _marrow_writer(name):
+    return "marrow" in str(name or "").lower()
+
+
+def insulin_counted(by_source, amount=lambda v: v):
+    """The writers of one day that count when the person chose no sources:
+    the one with the largest total, as for other logged amounts, and what
+    an AI logged through Marrow on top of it. A dose the person told
+    their AI is one they took, whatever else a pump or a pen app wrote
+    that day, so it never drops out of the day."""
+    own = [v for s, v in by_source.items() if _marrow_writer(s)]
+    rest = [v for s, v in by_source.items() if not _marrow_writer(s)]
+    return own + ([max(rest, key=amount)] if rest else [])
+INSULIN_ASK_UNITS = ("units is required: the exact number of units the person "
+                     "said they took. Ask them. Never estimate it, never work "
+                     "it out from carbs or glucose and never suggest one.")
+INSULIN_ASK_KIND = ("kind is required: basal or bolus, as the person said. "
+                    "Ask them. Do not guess it from the time or the amount.")
 MEALS = ("breakfast", "lunch", "dinner", "snack")
 # Workout activities the app can write (Apple Health activity types).
 ACTIVITIES = ("running", "walking", "cycling", "swimming", "rowing",
@@ -530,6 +624,10 @@ TARGET_BOUNDS = {
     "kcal": (800, 10000), "protein_g": (0, 600), "carbs_g": (0, 1500),
     "fat_g": (0, 600), "water_ml": (250, 10000), "steps": (1000, 100000),
     "sleep_hours": (3, 14), "exercise_minutes": (5, 600)}
+# What this server reads that an older one did not, said in the answer to
+# POST /device so a phone can send again what an older server left out:
+# the kind of an insulin record, and a direct source's single records.
+SERVER_TAKES = ("insulin_kind", "source_samples")
 WB_MAX_ITEMS = 20          # foods in one meal
 WB_MAX_QUEUED = 60         # entries waiting for the phone, per mirror
 WB_DAYS_BACK = 30          # how far in the past an entry may be filed
@@ -540,7 +638,8 @@ WB_PUSH_SLACK_S = 5        # a diary push this soon after the ack may predate th
 WB_INBOX_PAGE = 50
 WB_MAX_IDS = 20            # ids in one delete_entry or undo_entry call
 WB_SAMPLE_GRACE_S = 600    # applied, the sample's push not here yet: still known
-WB_DISABLED = ("Adding entries is turned off. In Marrow, open Connects, "
+WB_DISABLED = ("Adding entries is turned off. Do not retry any write until the "
+               "user enables it. Reads are still available. In Marrow, open Connects, "
                "then AI (iPhone) or AI & Exports (Android, and iPhone 1.8 "
                "and 1.8.1), open this connection and turn on Writes to "
                "Apple Health (iPhone) or Writes to Health Connect "
@@ -1060,6 +1159,15 @@ class Mirror:
         # When a sample first arrived here (2026-12). Empty on rows from
         # before, which read as having arrived long ago.
         self._add_columns("records", {"seen": "REAL"})
+        # 1.9.1: an insulin record's delivery reason, basal or bolus, as
+        # Apple Health marks it. Empty on rows from before, and on rows a
+        # writer left unmarked: those read as unknown.
+        self._add_columns("records", {"kind": "TEXT"})
+        # 1.9.1: the single records a direct source brings beside its day
+        # values (Nightscout's glucose readings, insulin and carbs). Kept
+        # apart from `records`: a source's key is its own metric, so
+        # nothing here is ever added to an Apple Health total.
+        self.conn.executescript(SOURCE_SAMPLES_SCHEMA)
         # Null on older rows. Only an explicitly zoned instant gets a marker.
         for table in ("records", "workouts"):
             self._add_columns(table, {"zoned_start_us": "INTEGER", "zoned_end_us": "INTEGER"})
@@ -1397,6 +1505,12 @@ class Mirror:
             return {"ok": True, "stream": stream, "added": n, "deleted": 0,
                     "ignored": max(len(sets) - n, 0)}
 
+        # 1.9.1: single records of a direct source, under the source's own
+        # key (nightscout_glucose). Servers before this ignored such a
+        # push (no Apple type, nothing stored) and answered 200.
+        if stream in SOURCE_SAMPLE_KEYS and not hk_type.startswith("HK"):
+            return self._ingest_source_samples(stream, payload, added, deleted, offset)
+
         n_add = n_del = n_ignored = 0
         cur = self.conn.cursor()
         # Keep the provenance check and the upsert in the same write transaction.
@@ -1511,6 +1625,10 @@ class Mirror:
                 num = None           # a symptom or mood: keep the entry
             if row_type not in SAMPLE_TYPES:
                 entry = None
+            # 1.9.1: basal or bolus, as Apple Health marks an insulin
+            # delivery. The phone sends the mark in `stage`.
+            mark = str(s.get("stage") or "").lower() if row_type == INSULIN_TYPE else None
+            mark = mark if mark in INSULIN_KINDS else None
             # Corrections do not necessarily include a matching tombstone.
             # Invalidate both affected totals, but preserve a verified score
             # on identical retries and on the initial history copy.
@@ -1522,9 +1640,10 @@ class Mirror:
                 touched.add((row_type, day))
             cur.execute("""
                 INSERT INTO records(uuid,type,source_name,device,unit,
-                    start_date,end_date,value,num,day,entry_id,seen,zoned_start_us,zoned_end_us)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    start_date,end_date,value,num,day,entry_id,seen,zoned_start_us,zoned_end_us,kind)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(uuid) DO UPDATE SET num=excluded.num,
+                    kind=COALESCE(excluded.kind, records.kind),
                     type=excluded.type, unit=excluded.unit,
                     source_name=excluded.source_name, device=excluded.device,
                     value=excluded.value, start_date=excluded.start_date,
@@ -1532,7 +1651,7 @@ class Mirror:
                     zoned_start_us=excluded.zoned_start_us, zoned_end_us=excluded.zoned_end_us,
                     entry_id=COALESCE(excluded.entry_id, records.entry_id)
                 """, (uuid, row_type, source, device, unit,
-                      start_s, end_s, text_value, num, day, entry, arrived, start_us, end_us))
+                      start_s, end_s, text_value, num, day, entry, arrived, start_us, end_us, mark))
             n_add += 1
             stored.add(uuid)
 
@@ -1595,6 +1714,274 @@ class Mirror:
         except (TypeError, ValueError, OverflowError, OSError):
             return None
         return COPY_STARTED_NOTE if abs(age) < COPY_FRESH else None
+
+    # ---- a direct source's single records (app 1.9.1) ----
+
+    def _ingest_source_samples(self, key, payload, added, deleted, offset):
+        """Nightscout's glucose readings, insulin and carbs, one row each.
+        Idempotent on the id. On a hosted copy rows older than the raw
+        window are not kept: the source's day values carry those days."""
+        floor = self._floor(self.raw_days) if getattr(self, "raw_days", None) else None
+        cur = self.conn.cursor()
+        arrived = time.time()
+        n_add = n_del = n_ignored = n_deep = 0
+        for s in added[:SOURCE_SAMPLES_PUSH]:
+            uuid = str(s.get("uuid") or "")[:120]
+            start = str(s.get("start") or "")
+            value = s.get("value")
+            if (not uuid or not start or isinstance(value, bool)
+                    or not isinstance(value, (int, float)) or not math.isfinite(value)):
+                n_ignored += 1
+                continue
+            try:
+                start_s, end_s, day, start_us, _end_us = event_times(
+                    cur, False, uuid, s, offset, start, str(s.get("end") or start))
+            except ValueError:
+                n_ignored += 1
+                continue
+            if floor and day < floor:
+                n_deep += 1
+                continue
+            mark = str(s.get("stage") or "").lower()
+            cur.execute(
+                "INSERT INTO source_samples(uuid,type,unit,start_date,end_date,num,kind,day,seen,"
+                "zoned_start_us) VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(uuid) DO UPDATE SET type=excluded.type, unit=excluded.unit, "
+                "start_date=excluded.start_date, end_date=excluded.end_date, num=excluded.num, "
+                "kind=excluded.kind, day=excluded.day, zoned_start_us=excluded.zoned_start_us",
+                (uuid, key, str(s.get("unit") or "")[:20], start_s, end_s, float(value),
+                 mark if mark in INSULIN_KINDS else None, day, arrived, start_us))
+            n_add += 1
+        n_ignored += max(len(added) - SOURCE_SAMPLES_PUSH, 0)
+        for u in deleted[:SOURCE_SAMPLES_PUSH]:
+            cur.execute("DELETE FROM source_samples WHERE uuid=? AND type=?", (str(u), key))
+            n_del += cur.rowcount
+        if floor:
+            cur.execute("DELETE FROM source_samples WHERE type=? AND day<?", (key, floor))
+        over = cur.execute("SELECT COUNT(*) FROM source_samples WHERE type=?",
+                           (key,)).fetchone()[0] - SOURCE_SAMPLES_KEEP
+        if over > 0:
+            cur.execute(
+                "DELETE FROM source_samples WHERE rowid IN (SELECT rowid FROM source_samples "
+                "WHERE type=? ORDER BY day, start_date LIMIT ?)", (key, over))
+        cur.execute("INSERT INTO ingest_log VALUES(?,?,?,?,?)",
+                    (datetime.now().isoformat(timespec="seconds"),
+                     payload.get("seq"), key, n_add, n_del))
+        self.conn.commit()
+        out = {"status": "ok", "added": n_add, "deleted": n_del, "ignored": n_ignored}
+        if n_deep:
+            out["deep_dropped"] = n_deep
+        return out
+
+    def has_source_samples(self, key):
+        return self.conn.execute(
+            "SELECT 1 FROM source_samples WHERE type=? LIMIT 1", (key,)).fetchone() is not None
+
+    def source_samples(self, key, days, limit, floor=None, ceil=None, before=None):
+        """A source's single records, newest first: (start, end, value,
+        unit, kind). `before` is a record's start, as for metric_samples:
+        only records that began earlier come back."""
+        floor, ceil = self._floor(days, floor), ceil or self.FAR
+        cutoff = 2**63 - 1
+        if before:
+            at = _epoch(before)
+            if at is None:
+                try:
+                    parsed = datetime.fromisoformat(str(before).replace("Z", "+00:00"))
+                    at = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+                except (ValueError, OverflowError):
+                    raise ValueError("Invalid sample cursor") from None
+            cutoff = round(at * 1000000)
+        # The absolute instant, as samples() orders: a row without its own
+        # zone has a local label and the push's offset.
+        instant = ("COALESCE(zoned_start_us, CAST(strftime('%s', substr(start_date,1,19)"
+                   " || substr(start_date,21,3) || ':' || substr(start_date,24,2)) AS INTEGER)"
+                   " * 1000000, CAST(strftime('%s',substr(start_date,1,19)) AS INTEGER)*1000000)")
+        return self.conn.execute(
+            f"SELECT start_date, end_date, num, unit, kind FROM source_samples "
+            f"WHERE type=? AND day>=? AND day<=? AND {instant} < ? "
+            f"ORDER BY {instant} DESC, uuid DESC LIMIT ?",
+            (key, floor, ceil, cutoff, limit)).fetchall()
+
+    # ---- insulin (app 1.9.1) ----
+
+    def insulin_by_kind(self, days, totals, floor=None, ceil=None):
+        """Each day's insulin as basal, bolus and unknown, from the single
+        records that are here, for the days where they add up to the day's
+        value in `totals` (what metric_daily says). A day whose records do
+        not add up to it (the phone counted writers that overlap, or only
+        its day value is kept here) gets no split, never one that
+        disagrees with the total. With no chosen sources the writers are
+        the ones the day's value counts (insulin_counted). Unmarked
+        records are unknown, never guessed. {} when no record in the
+        window carries a mark."""
+        floor, ceil = self._floor(days, floor), ceil or self.FAR
+        per, marked = {}, False
+        for day, src, kind, num in self.conn.execute(
+                "SELECT day, COALESCE(source_name,''), kind, num FROM records "
+                "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL "
+                "AND num BETWEEN 0 AND 1000000", (INSULIN_TYPE, floor, ceil)):
+            name = kind if kind in INSULIN_KINDS else "unknown"
+            marked = marked or name != "unknown"
+            split = per.setdefault(day, {}).setdefault(src, {})
+            split[name] = split.get(name, 0) + num
+        if not marked:
+            return {}
+        counted = None
+        out = {}
+        for day, by_source in sorted(per.items()):
+            if counted is not None:
+                picked = [v for s, v in by_source.items() if s in counted]
+            else:
+                picked = insulin_counted(by_source, amount=lambda v: sum(v.values()))
+            split = {}
+            for one in picked:
+                for name, v in one.items():
+                    split[name] = split.get(name, 0) + v
+            total = totals.get(day)
+            if split and total is not None and abs(sum(split.values()) - total) <= 0.011:
+                out[day] = {name: round(v, 3) for name, v in sorted(split.items())}
+        return out
+
+    def _insulin_instant(self, p):
+        """When a dose was taken, seconds since 1970: its own instant when
+        the call gave no time (`at`), else its day and time read on the
+        phone's clock as last registered. None when neither reads."""
+        at = p.get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at):
+            return float(at)
+        try:
+            wall = datetime.strptime(f"{p.get('day')} {p.get('time')}", "%Y-%m-%d %H:%M")
+        except (ValueError, TypeError):
+            return None
+        off = self.device().get("tz_offset_seconds") or 0
+        return wall.replace(tzinfo=timezone(timedelta(seconds=off))).timestamp()
+
+    def insulin_doses(self, without=None):
+        """Every insulin entry an AI sent that is not cancelled, failed or
+        undone, as it stands now: {entry id: {units, reason, at, day, time,
+        said, created, gone}}. Corrections and removals sent since are applied
+        in order, waiting ones too (they are about to happen). One whose
+        undo is waiting is left out (it is about to be taken back).
+        `without`: an inbox id to read as if it had never been sent, which
+        is how the entry would stand once that item is undone."""
+        now = time.time()
+        floor = now - (WB_DAYS_BACK + 2) * 86400
+        doses = {}
+        for wid, payload, created, state, done_at in self.conn.execute(
+                "SELECT id, payload, created, state, done_at FROM inbox WHERE kind='insulin' "
+                "AND state IN ('queued','applied') AND created>? ORDER BY created, rowid", (floor,)):
+            try:
+                was = json.loads(payload)
+            except ValueError:
+                continue
+            at = self._insulin_instant(was)
+            if at is None:
+                continue
+            entry = f"{wid}-0"
+            # Applied long ago and no longer among the records: the person
+            # removed it on the phone.
+            lost = (state == "applied" and (done_at or 0) < now - WB_UNMIRRORED_S
+                    and not self.conn.execute("SELECT 1 FROM records WHERE entry_id=? LIMIT 1",
+                                              (entry,)).fetchone())
+            doses[entry] = {"units": was.get("units"), "reason": was.get("reason"), "at": at,
+                            "day": was.get("day"), "time": was.get("time"), "created": created,
+                            "said": insulin_said_at(was, at), "gone": bool(lost)}
+        leaving = set()
+        for (payload,) in self.conn.execute(
+                "SELECT payload FROM inbox WHERE kind='undo' AND state='queued'"):
+            try:
+                leaving.add(str(json.loads(payload).get("target") or ""))
+            except ValueError:
+                pass
+        for wid, kind, payload in self.conn.execute(
+                "SELECT id, kind, payload FROM inbox WHERE kind IN ('edit','delete') "
+                "AND state IN ('queued','applied') AND created>? ORDER BY created, rowid", (floor,)):
+            if wid == without or wid in leaving:
+                continue
+            try:
+                change = json.loads(payload)
+            except ValueError:
+                continue
+            dose = doses.get(str(change.get("entry_id") or ""))
+            if not dose:
+                continue
+            if kind == "delete":
+                dose["gone"] = True
+            else:
+                given = change.get("set") or {}
+                dose["units"] = given.get("units", dose["units"])
+                dose["reason"] = given.get("reason", dose["reason"])
+        return doses
+
+    def insulin_repeat(self, units, reason, at, confirmed=False, skip=None, doses=None):
+        """Why a dose would be a second copy of one that stands, or None.
+        The same units, kind and minute is never there twice. The same
+        units and kind for a time within ten minutes, sent within ten
+        minutes, waits for the person's word that it was a second dose.
+        `skip`: the entry that is itself being written again."""
+        if at is None:
+            return None
+        now = time.time()
+        near = None
+        doses = self.insulin_doses() if doses is None else doses
+        for entry, d in sorted(doses.items(), key=lambda kv: -kv[1]["created"]):
+            if entry == skip or d["gone"] or d["units"] != units or d["reason"] != reason:
+                continue
+            said = f"{units:g} units, {reason}, at {d['said']}"
+            if int(d["at"] // 60) == int(at // 60):
+                return (f"That dose is already here ({said}, entry {entry}). Nothing was added: "
+                        "the same units, kind and minute is never logged twice. If the person "
+                        "took another dose, it has a time of its own: ask them for it.")
+            if (near is None and not confirmed and now - d["created"] < INSULIN_REPEAT_S
+                    and abs(d["at"] - at) < INSULIN_REPEAT_S):
+                ago = max(int((now - d["created"]) // 60), 0)
+                near = (f"The same dose was logged {ago} min ago ({said}, entry {entry}). Nothing "
+                        "was added. If the person really took the same dose a second time, ask "
+                        "them to confirm it, then call again with confirm_repeat true and its "
+                        "own time.")
+        # The same minute is looked for among all of them first.
+        return near
+
+    def insulin_undo_refusal(self, wid, payload):
+        """Why taking back a removal or a correction of an insulin entry is
+        refused, or None (also for anything that is not insulin). Taking a
+        removal back writes the dose again, and taking a correction back
+        writes it as it was. Both are a write of insulin: only while the
+        phone takes insulin entries, and never next to a dose with the
+        same units, kind and minute (logged again after the removal, say).
+        The phone checks the same before it writes."""
+        try:
+            entry = str(json.loads(payload).get("entry_id") or "")
+        except ValueError:
+            return None
+        m = ENTRY_ID_RE.match(entry)
+        if not m or not self.conn.execute(
+                "SELECT 1 FROM inbox WHERE id=? AND kind='insulin'", (m.group(1),)).fetchone():
+            return None
+        dev = self.device()
+        if "insulin" not in (dev.get("kinds") or []):
+            return insulin_off_entries(dev)
+        doses = self.insulin_doses(without=wid)
+        back = doses.get(entry)
+        if not back:
+            return None
+        if self.insulin_repeat(back["units"], back["reason"], back["at"], confirmed=True,
+                               skip=entry, doses=doses):
+            return (f"Taking that back would put the same dose there twice ({back['units']:g} units, "
+                    f"{back['reason']}, at {back['said']}): it was logged again since. "
+                    "Nothing was changed. Remove the other entry first if this one is the one "
+                    "to keep.")
+        return None
+
+    def keyed_write(self, idem_key):
+        """(kind, payload) of the entry already sent under this idempotency
+        key, None when there is none."""
+        if idem_key in (None, ""):
+            return None
+        return self.conn.execute("SELECT kind, payload FROM inbox WHERE idem=? "
+                                 "ORDER BY created DESC LIMIT 1",
+                                 ("k:" + str(idem_key)[:100],)).fetchone()
 
     def status(self):
         c = self.conn
@@ -1674,6 +2061,9 @@ class Mirror:
             "push_env": ("sandbox" if body.get("push_env") == "sandbox"
                          else "production"),
             "app_version": str(body.get("app_version") or "")[:20],
+            # Which kind of phone, by the push service it names (no token
+            # is kept here): an Android phone has no insulin switch.
+            "push_platform": "fcm" if body.get("push_platform") == "fcm" else "apns",
             "tz_offset_seconds": max(-50400, min(offset, 50400)),
             "updated": time.time(),
         }
@@ -1844,6 +2234,16 @@ class Mirror:
         kind, state, result, payload = row
         if kind == "undo":
             return refuse("not_allowed", "That id is an undo, not an entry.")
+        if kind == "insulin" and state == "applied" and insulin_closed(self.device()):
+            # 1.9.1: taking a logged dose back removes it from Marrow and
+            # Apple Health. Not with Insulin entries off: nothing could
+            # bring it back. (One still waiting is only cancelled, below.)
+            return refuse("not_allowed", insulin_off_entries(self.device()))
+        if kind in ("delete", "edit") and state == "applied":
+            # 1.9.1: for an insulin entry this writes a dose (again).
+            why = self.insulin_undo_refusal(wid, payload)
+            if why:
+                return refuse("not_allowed", why)
         if state == "queued":
             self.conn.execute(
                 "UPDATE inbox SET state='cancelled', done_at=? WHERE id=?",
@@ -1909,6 +2309,16 @@ class Mirror:
                 e["day"] = p.get("day")
                 if kind == "water":
                     e["ml"] = p.get("ml")
+                elif kind == "insulin":
+                    e.update(units=p.get("units"), insulin_kind=p.get("reason"))
+                    at = p.get("at")
+                    if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at):
+                        # Logged with no time: the instant, and no clock
+                        # text from an offset that may be stale.
+                        del e["day"]
+                        e["at"] = insulin_instant_text(at)
+                    else:
+                        e["time"] = p.get("time")
                 else:
                     e["kg"] = p.get("kg")
                 if state == "applied":
@@ -1988,7 +2398,7 @@ class Mirror:
             return (SAMPLE_TYPES[row[0]], row[1]) if row[0] in SAMPLE_TYPES else None
         row = self.conn.execute(
             "SELECT kind, payload, state, done_at FROM inbox WHERE id=? "
-            "AND kind IN ('water','weight')", (m.group(1),)).fetchone()
+            "AND kind IN ('water','weight','insulin')", (m.group(1),)).fetchone()
         if not row:
             return None
         kind, payload, state, done_at = row
@@ -2176,8 +2586,9 @@ class Mirror:
                     f"SELECT 1 FROM daily_verified WHERE type IN ({','.join('?' * len(keys))}) "
                     f"AND {_DAY_VALID} LIMIT 1", keys).fetchone():
                 return quantity
-        if is_source_key(key) and self.conn.execute(
-                "SELECT 1 FROM daily_verified WHERE type=? LIMIT 1", (key,)).fetchone():
+        if is_source_key(key) and (self.conn.execute(
+                "SELECT 1 FROM daily_verified WHERE type=? LIMIT 1", (key,)).fetchone()
+                or self.has_source_samples(key)):
             return key
         return None
 
@@ -2276,6 +2687,16 @@ class Mirror:
             rows = sorted((day, max(per.values())) for day, per in totals.items())
         elif apple_type in CUMULATIVE_TYPES and counts_larger(apple_type):
             return self._activity_daily(apple_type, floor, ceil)
+        elif apple_type == INSULIN_TYPE:
+            # 1.9.1: the writer with the largest total, as below, and
+            # Marrow's own entries on top of it (insulin_counted).
+            sums = {}
+            for day, src, s in self.conn.execute(
+                    "SELECT day, COALESCE(source_name,''), SUM(num) FROM records "
+                    "WHERE type=? AND day>=? AND day<=? AND num IS NOT NULL AND num BETWEEN 0 AND 1000000 "
+                    "GROUP BY day, source_name", (apple_type, floor, ceil)):
+                sums.setdefault(day, {})[src] = s
+            rows = sorted((day, sum(insulin_counted(by))) for day, by in sums.items())
         elif apple_type in CUMULATIVE_TYPES:
             # Phone and watch both record the same walk. A flat SUM
             # double-counts (observed +35% on steps). Per-source day totals,
@@ -2308,7 +2729,8 @@ class Mirror:
         merged.update(ver)
         return sorted(merged.items())
 
-    def samples(self, apple_type, days, limit, floor=None, ceil=None, before=None, *, cursors=False):
+    def samples(self, apple_type, days, limit, floor=None, ceil=None, before=None, *, cursors=False,
+                kinds=False):
         """Old timestamp bounds remain exclusive. A split tie needs a second key."""
         floor, ceil = self._floor(days, floor), ceil or self.FAR
         left = self.diet_leftovers(apple_type)
@@ -2343,7 +2765,7 @@ class Mirror:
                     raise ValueError("Invalid sample cursor") from None
             cutoff = round(at * 1000000)
         rows = self.conn.execute(
-            f"SELECT start_date, end_date, value, num, source_name, entry_id, uuid, {instant} AS instant "
+            f"SELECT start_date, end_date, value, num, source_name, entry_id, uuid, {instant} AS instant, kind "
             "FROM records WHERE type=? AND day>=? AND day<=? "
             # Exclude legacy invalid numeric samples before pagination so
             # they cannot hide the next valid row. Keep text-only categories.
@@ -2358,7 +2780,7 @@ class Mirror:
         rows = []
         for i, r in enumerate(page[:limit]):
             cursor = r[0] + "|" + digest(r[6]) if split and i == limit-1 else None
-            rows.append(r[:6] + ((cursor,) if cursors else ()))
+            rows.append(r[:6] + ((cursor,) if cursors else ()) + ((r[8],) if kinds else ()))
         if apple_type in PERCENT_TYPES:
             # Apple hands these over as a fraction (0.97) and that is what
             # is stored. Every read says percent (97), as the app and the
@@ -3017,9 +3439,47 @@ _WINDOW_ARG = {"type": "integer",
                               "(default 60, the app's own window, 7 to 90)"}
 
 
+# Resolve only unambiguous read keys. Never change fields on a write,
+# a source-specific metric or a target. Permissions use the resolved key.
+_METRIC_ALIASES = {
+    "steps": "step_count", "stepcount": "step_count",
+    "hrv": "heart_rate_variability_s_d_n_n",
+    "heart_rate_variability_sdnn": "heart_rate_variability_s_d_n_n",
+    "hrv_sdnn": "heart_rate_variability_s_d_n_n",
+    "weight": "body_mass", "body_weight": "body_mass",
+    "active_calories": "active_energy_burned",
+    "resting_hr": "resting_heart_rate", "rhr": "resting_heart_rate",
+}
+
+
+def canonical_metric(key):
+    if not isinstance(key, str):
+        return key
+    return _METRIC_ALIASES.get(key.strip().lower().replace(" ", "_"), key)
+
+
+def metric_arguments(name, args):
+    if not isinstance(args, dict):
+        return args
+    if name in ("metric_daily", "metric_samples") and "metric" in args:
+        key = canonical_metric(args["metric"])
+        if key != args["metric"]:
+            return dict(args, metric=key)
+    if name == "baselines" and isinstance(args.get("metrics"), list):
+        keys = [canonical_metric(k) for k in args["metrics"][:40]]
+        if keys != args["metrics"][:40]:
+            return dict(args, metrics=keys + args["metrics"][40:])
+    return args
+
+
+READ_ONLY_HINT = ("Writing is off for this connection. Use read tools only. "
+                  "Do not try a write until the user enables it in Marrow. ")
+
+
 def _days(text):
     return {"days": {"type": "integer", "description": text +
-                     ". Lookback from today. For one calendar date use matching from and to dates."},
+                     ". Longer lookbacks are capped. Split longer ranges "
+                     "into non-overlapping calls. Use matching from and to dates for a single day."},
             **_RANGE}
 
 
@@ -3051,7 +3511,9 @@ TOOLS = [
                     "like). Prefer this to metric_samples for trends and "
                     "comparisons between days.",
      "inputSchema": {"type": "object", "properties": {
-         "metric": {"type": "string", "description": "Metric key"},
+         "metric": {"type": "string", "description":
+                    "Use a key from list_metrics. Common aliases include steps, "
+                    "weight and HRV (SDNN). For daily sleep hours use sleep_hours."},
          **_days("Days back (default 30, max 400)")},
          "required": ["metric"]},
      "outputSchema": {"type": "object", "properties": {
@@ -3063,11 +3525,15 @@ TOOLS = [
                     "matter. For daily totals use metric_daily. When a "
                     "page is full (limit records), pass the last record's "
                     "cursor if present, otherwise its start, as before. A weight "
-                    "(body_mass), water (dietary_water) or body fat record "
-                    "you logged carries an id that edit_entry and "
-                    "delete_entry take.",
+                    "(body_mass), water (dietary_water), body fat or insulin "
+                    "record you logged carries an id that edit_entry and "
+                    "delete_entry take. An insulin record says its kind: "
+                    "basal, bolus or unknown. Nightscout's glucose (mg/dL), "
+                    "insulin and carbs have single records too.",
      "inputSchema": {"type": "object", "properties": {
-         "metric": {"type": "string", "description": "Metric key"},
+         "metric": {"type": "string", "description":
+                    "Use a key from list_metrics. Common aliases include steps, "
+                    "weight and HRV (SDNN). For sleep duration use sleep_log."},
          **_days("Days back (default 7, max 400)"),
          "limit": {"type": "integer",
                    "description": "Max records (default 200, max 1000)"},
@@ -3294,6 +3760,11 @@ WRITE_TOOLS = [
          "ml": {"type": "number", "description": "Water entry: the corrected amount"},
          "oz": {"type": "number"},
          "body_fat_percent": {"type": "number"},
+         "units": {"type": "number",
+                   "description": "Insulin entry: the corrected units, "
+                                  "exactly as the user said them"},
+         "kind": {"type": "string", "enum": list(INSULIN_KINDS),
+                  "description": "Insulin entry: the corrected kind"},
          **_WB_KEY},
          "required": ["entry_id"]}},
     {"name": "delete_entry",
@@ -3326,6 +3797,32 @@ WRITE_TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "kg": {"type": "number"}, "lb": {"type": "number"},
          "body_fat_percent": {"type": "number"}, **_WB_WHEN}}},
+    {"name": "log_insulin",
+     "description": "Record an insulin dose the user took, in Marrow and "
+                    "Apple Health. Record keeping only: never give dosing "
+                    "advice. units is the exact number the user said: "
+                    "never estimate, round or convert it, never work it "
+                    "out from carbs or glucose, never suggest one. kind is "
+                    "basal (long acting) or bolus (mealtime or correction) "
+                    "as the user said. If units or kind is missing or "
+                    "unclear, ask. time (HH:MM) is when they took it: "
+                    "without one it is filed at this minute, and an "
+                    "earlier day needs its time. The same units, kind and "
+                    "minute is never logged twice. Returns an id for "
+                    "undo_entry, edit_entry and delete_entry.",
+     "inputSchema": {"type": "object", "properties": {
+         "units": {"type": "number",
+                   "description": "Units of insulin exactly as the user "
+                                  "said: more than 0, at most 100, up to "
+                                  "two decimals"},
+         "kind": {"type": "string", "enum": list(INSULIN_KINDS),
+                  "description": "basal or bolus, as the user said"},
+         "confirm_repeat": {"type": "boolean",
+                            "description": "Only after the user confirmed "
+                                           "a second identical dose within "
+                                           "ten minutes of the first"},
+         **_WB_WHEN},
+         "required": ["units", "kind"]}},
     {"name": "log_workout",
      "description": "Record a workout the user did but did not track: a "
                     "run, a ride, a class. Goes to Apple Health as a "
@@ -3480,6 +3977,7 @@ TOOL_TITLES = {
     "log_meal": "Log a meal",
     "log_water": "Log water",
     "log_weight": "Log weight",
+    "log_insulin": "Log insulin",
     "log_workout": "Log a workout",
     "log_strength": "Log a lifting session",
     "log_sleep": "Log sleep",
@@ -3511,6 +4009,11 @@ ANNOTATED_TOOLS = annotate(TOOLS)
 ANNOTATED_READ_TOOLS = annotate(READ_TOOLS)
 
 
+# Tools listed only once the phone says it takes their kind (1.9.1): the
+# person turns insulin on in the app, and an older app never says it.
+OPT_IN_TOOLS = {"log_insulin": "insulin"}
+
+
 def listed_tools(mirror, writes=True):
     """tools/list for one mirror, on both servers: the reads, the write
     tools when asked for, and medications only once the phone has sent
@@ -3518,9 +4021,11 @@ def listed_tools(mirror, writes=True):
     medications stay on the phone, so no AI reads an empty list as "this
     person takes nothing"."""
     tools = ANNOTATED_TOOLS if writes else ANNOTATED_READ_TOOLS
-    if mirror.sends_medications():
-        return tools
-    return [t for t in tools if t["name"] != "medications"]
+    # 1.9.1: log_insulin only once the phone says it takes insulin entries
+    # (the person turned them on). Called anyway, it says how to turn it on.
+    hidden = ([] if mirror.sends_medications() else ["medications"]) + [
+        t for t, kind in OPT_IN_TOOLS.items() if kind not in (mirror.device().get("kinds") or [])]
+    return [t for t in tools if t["name"] not in hidden]
 
 # The Marrow icon for an AI app that shows one next to the server (MCP
 # 2025-11-25 serverInfo.icons; older clients ignore the field). Inline, 96 px,
@@ -3541,6 +4046,8 @@ INSTRUCTIONS = (
     "the user's own normal) or what_changed for a review. baselines says "
     "whether a number is high or low for this person. data_quality says what "
     "is missing or stale: check it before concluding something did not happen. "
+    "Use list_metrics for exact keys. For longer periods split the request "
+    "into non-overlapping date ranges within each tool's limit. "
     "Reads take days back, or from and to on the phone's calendar. Health "
     "metrics are in stored SI units and strength sets carry their unit. If the "
     "connection allows writing in the app (Writes to Apple Health on iPhone, "
@@ -3552,7 +4059,10 @@ INSTRUCTIONS = (
     "the entry's id: every food in nutrition_log has one, and so does the "
     "weight and water you logged (metric_samples). The phone applies each "
     "change and undo_entry takes it back. Never log, change or remove "
-    "anything the user did not ask for.")
+    "anything the user did not ask for. Insulin doses are logged with "
+    "log_insulin, which is listed once the person has turned on Insulin "
+    "entries in Marrow 1.9.1 or later (Connects, AI, What your AI can read): only "
+    "the exact units and kind they say, never an estimate and never advice.")
 
 # Prompts: the questions people actually bring, as one click. Each says
 # which tools to call and how to speak (the user's own normal, neutral
@@ -3619,7 +4129,9 @@ PROMPT_TEXT = {
         "sleep, a symptom or a mood) and call the matching log tool once per "
         "item with sensible amounts. Use today and the current time unless "
         "the text says otherwise. If a quantity is unclear, make a reasonable "
-        "estimate and say so. Afterwards, confirm in one line what was "
+        "estimate and say so. Never for insulin: log a dose only with the "
+        "units and the kind (basal or bolus) exactly as written, and ask when "
+        "either is missing. Afterwards, confirm in one line what was "
         "logged. If write-back is turned off in the app, say how to turn it "
         "on (Marrow, Connects, AI on iPhone or AI & Exports on Android, this "
         "connection, Writes to Apple Health or Writes to Health Connect. "
@@ -3758,6 +4270,69 @@ def negotiate_protocol(params):
     return PROTOCOL_VERSION
 
 
+class ReliabilityWindow:
+    """Optional bounded counts. Never accepts a tool name, identity or payload."""
+
+    REASONS = frozenset(("ok", "plan_paused", "not_shared", "writes_off",
+                         "unsupported_write", "invalid_arguments", "unknown_metric",
+                         "date_range", "rate_limit", "phone_unavailable", "sync_pending",
+                         "queue_full", "rpc_error",
+                         "server_error", "other_refusal"))
+
+    def __init__(self, until):
+        self.until = until
+        self.lock = threading.Lock()
+        self.totals = defaultdict(int)
+
+    @classmethod
+    def configured(cls):
+        # Absolute cutoff, so a restart cannot start a fresh 72 hours.
+        try:
+            until = int(os.environ.get("MARROW_MCP_COUNT_UNTIL", "0"))
+        except ValueError:
+            return None
+        if 0 < until - time.time() <= 72 * 3600:
+            return cls(until)
+        return None
+
+    def note(self, reason, group="local"):
+        now = time.time()
+        if now >= self.until:
+            return
+        if reason not in self.REASONS or group not in ("claude_host", "other", "local"):
+            return
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        with self.lock:
+            self.totals[(day, group, reason)] += 1
+
+    def snapshot(self):
+        with self.lock:
+            return [{"utc_day": d, "group": g, "reason": r, "count": n}
+                    for (d, g, r), n in sorted(self.totals.items())]
+
+
+def refusal_reason(error):
+    """Only fixed labels go into counters. Never store error text."""
+    if type(error) is not ValueError:
+        return "server_error"
+    text = str(error)
+    if text == WB_DISABLED:
+        return "writes_off"
+    if text == WB_UPDATE:
+        return "unsupported_write"
+    if text == WB_QUEUE_FULL:
+        return "queue_full"
+    if text == WB_HOURLY:
+        return "rate_limit"
+    if text.startswith("nothing is here yet for "):
+        return "sync_pending"
+    if text.startswith("unknown metric:"):
+        return "unknown_metric"
+    if text.startswith(("from and to may be", "from must", "to must")):
+        return "date_range"
+    return "invalid_arguments"
+
+
 class McpCounts:
     """How /mcp calls ended, as counts only: method, tool name and outcome
     from fixed lists, plus the client family and protocol revision seen at
@@ -3775,6 +4350,7 @@ class McpCounts:
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.window = ReliabilityWindow.configured()
         self.calls = defaultdict(int)
         self.clients = defaultdict(int)
         self.protocols = defaultdict(int)
@@ -3815,6 +4391,7 @@ class McpCounts:
             rows = [{"method": m, "tool": t, "outcome": o, "count": n}
                     for (m, t, o), n in sorted(self.calls.items())]
             return {"version": __version__, "total": sum(r["count"] for r in rows),
+                    **({"reliability": self.window.snapshot()} if self.window else {}),
                     "calls": rows, "clients": dict(sorted(self.clients.items())),
                     "protocols": dict(sorted(self.protocols.items()))}
 
@@ -4014,6 +4591,9 @@ def _batch_delete(mirror, ids, key, client, on_queued, max_ids):
         if status != "ok":
             r.update(status=status, error=WB_FIND_ERRORS[status])
             continue
+        if _what == "insulin" and insulin_closed(dev):
+            r.update(status="not_allowed", error=insulin_off_entries(dev))
+            continue
         try:
             q = mirror.queue_write(
                 "delete", {"entry_id": entry_id, "day": day}, client,
@@ -4061,7 +4641,93 @@ SAMPLE_EDIT = {
     "water": "That entry is water. Give its corrected amount as ml or oz.",
     "bodyfat": "That entry is body fat. Give its corrected value as "
                "body_fat_percent.",
+    "insulin": "That entry is insulin. Give its corrected units, exactly as "
+               "the person said them, or its kind (basal or bolus).",
 }
+
+
+def _insulin_units(v):
+    """The units of one dose exactly as given: a number above 0, at most
+    INSULIN_MAX_UNITS, with at most two decimals. Nothing is rounded: a
+    value that does not fit is refused."""
+    if v is None or v == "":
+        raise ValueError(INSULIN_ASK_UNITS)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("units must be a number: the units of insulin exactly as the "
+                         "person said them")
+    f = float(v)
+    if not math.isfinite(f) or f <= 0:
+        raise ValueError("units must be more than 0")
+    if f > INSULIN_MAX_UNITS:
+        raise ValueError(f"units cannot be more than {INSULIN_MAX_UNITS} in one entry. Check the "
+                         "number with the person. A larger dose is logged in the app")
+    # Exactly a number of two decimals: 1e-9 is not "more than 0" by
+    # rounding to 0.0, and 99.999999999 is not 100.
+    if round(f, 2) != f or round(f, 2) <= 0:
+        raise ValueError("units can have at most two decimals. Use the number the person "
+                         "said, do not round it yourself: ask them")
+    return round(f, 2)
+
+
+def _insulin_kind(v):
+    kind = str(v or "").strip().lower()
+    if kind not in INSULIN_KINDS:
+        raise ValueError(INSULIN_ASK_KIND)
+    return kind
+
+
+def _insulin_when(mirror, args):
+    """(day, HH:MM, instant) of a dose. With a time the person gave, the
+    day and time are the phone's wall clock and the phone reads them in
+    its own zone: the instant is None. Today without a time is this
+    minute, sent as the instant itself (seconds since 1970): the clock
+    time this server would write for it comes from the offset the phone
+    last registered, which is an hour off after a change of clocks or a
+    flight until Marrow is opened, and the phone would file the dose at
+    that wrong hour. An earlier day needs the time the person gave: a
+    made up hour would be a made up fact about a medication."""
+    day, now = _wb_day(mirror, args)
+    given = args.get("time")
+    if given not in (None, "") and not isinstance(given, str):
+        raise ValueError("time must be HH:MM (24 hour), as text")
+    when = _wb_time(args)
+    if when is None:
+        if day != now.strftime("%Y-%m-%d"):
+            raise ValueError("time is required for a dose on an earlier day: HH:MM as the "
+                             "person said it. Ask them, do not make one up")
+        return day, now.strftime("%H:%M"), int(time.time() // 60) * 60
+    if datetime.strptime(f"{day} {when}", "%Y-%m-%d %H:%M") > now + timedelta(minutes=5):
+        raise ValueError("that time is in the future: it is "
+                         f"{now.strftime('%Y-%m-%d %H:%M')} on the phone, by the clock it last "
+                         "reported. If the phone changed time zone since, open Marrow once and "
+                         "try again. Nothing was logged")
+    return day, when, None
+
+
+def insulin_instant_text(at):
+    """A dose's instant as text nobody can read in a wrong zone: UTC, as
+    queued_at is written."""
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def insulin_said_at(payload, at):
+    """How a message names when a dose was taken. A time the person gave
+    is said as they gave it. A dose logged with no time is this server's
+    to name only as the instant: the clock time it would write comes from
+    the offset the phone last registered, which can be an hour off."""
+    if payload.get("at") is None:
+        return f"{payload.get('day')} {payload.get('time')}"
+    return insulin_instant_text(at)
+
+
+def _same_dose(a, b):
+    """Whether two insulin payloads are the same call sent twice: the
+    units and kind, and the time when both gave one."""
+    if (a.get("units"), a.get("reason")) != (b.get("units"), b.get("reason")):
+        return False
+    if a.get("at") is None and b.get("at") is None:
+        return (a.get("day"), a.get("time")) == (b.get("day"), b.get("time"))
+    return (a.get("at") is None) == (b.get("at") is None)
 
 
 def _wb_clock(mirror, value, what):
@@ -4158,6 +4824,22 @@ def call_write_tool(mirror, name, args, client=None, on_queued=None,
                     changes["ml"] = _wb_num(args, "ml", 1, 5000)
                 elif args.get("oz") is not None:
                     changes["ml"] = round(_wb_num(args, "oz", 0.03, 170) * 29.5735, 1)
+            elif what == "insulin":
+                if "insulin" not in (mirror.device().get("kinds") or []):
+                    # A correction writes the dose again: only while the
+                    # phone takes insulin entries.
+                    raise ValueError(insulin_off_entries(mirror.device()))
+                if args.get("units") is not None:
+                    changes["units"] = _insulin_units(args.get("units"))
+                if args.get("kind") not in (None, ""):
+                    changes["reason"] = _insulin_kind(args.get("kind"))
+                stands = mirror.insulin_doses().get(entry_id)
+                if changes and stands and mirror.insulin_repeat(
+                        changes.get("units", stands["units"]), changes.get("reason", stands["reason"]),
+                        stands["at"], confirmed=True, skip=entry_id):
+                    raise ValueError("That would make it the same as another dose at that minute "
+                                     "(same units and kind). Nothing was changed. If one of the two "
+                                     "is a mistake, remove it with delete_entry.")
             elif args.get("body_fat_percent") is not None:
                 changes["body_fat_percent"] = _wb_num(args, "body_fat_percent", 1, 75)
             if not changes:
@@ -4192,6 +4874,8 @@ def call_write_tool(mirror, name, args, client=None, on_queued=None,
         if ids is not None:
             return _batch_delete(mirror, ids, key, client, on_queued, max_ids)
         entry_id, day, _what = _wb_entry(mirror, args)
+        if _what == "insulin" and insulin_closed(mirror.device()):
+            raise ValueError(insulin_off_entries(mirror.device()))
         kind = "delete"
         payload = {"entry_id": entry_id, "day": day}
         extra = {"entry_id": entry_id, "day": day}
@@ -4223,6 +4907,51 @@ def call_write_tool(mirror, name, args, client=None, on_queued=None,
                 raise ValueError(WB_UPDATE)
             payload["body_fat_percent"] = fat
             extra["body_fat_percent"] = fat
+    elif name == "log_insulin":
+        dev = mirror.device()
+        if dev.get("write_enabled") and "insulin" not in (dev.get("kinds") or []):
+            # An older Marrow, Android, the switch off, or Apple Health
+            # does not let Marrow write insulin.
+            raise ValueError(insulin_off(dev))
+        units = _insulin_units(args.get("units"))
+        reason = _insulin_kind(args.get("kind"))
+        day, when, at = _insulin_when(mirror, args)
+        payload = {"day": day, "time": when, "units": units, "reason": reason}
+        if at is not None:
+            payload["at"] = at
+        sent = mirror.keyed_write(key)
+        if sent:
+            # The same call again under its key answers with the first
+            # entry (below). Another dose under a used key would be
+            # answered "duplicate" and never logged: said out loud instead.
+            try:
+                same = sent[0] == "insulin" and _same_dose(json.loads(sent[1]), payload)
+            except ValueError:
+                same = False
+            if not same:
+                raise ValueError("That idempotency_key was already used for another entry, so "
+                                 "nothing was logged. Send this dose with a new key, or with none.")
+        else:
+            again = mirror.insulin_repeat(units, reason, mirror._insulin_instant(payload),
+                                          confirmed=args.get("confirm_repeat") is True)
+            if again:
+                raise ValueError(again)
+        if key in (None, ""):
+            # insulin_repeat alone says what a second copy is: a dose that
+            # failed on the phone, was cancelled or was removed can be sent
+            # again at once, which the two-minute rule for other kinds
+            # would answer with "duplicate".
+            key = "dose:" + secrets.token_hex(8)
+        kind = "insulin"
+        if at is None:
+            # The day and time the person gave, as they gave them.
+            extra = {"day": day, "time": when, "units": units, "kind": reason}
+        else:
+            # No time given: the instant it was logged at, which is what
+            # the phone files it by. Not a clock time: this server knows
+            # the phone's zone only as last registered, and "09:30" for a
+            # dose filed at 10:30 would be a wrong fact about a dose.
+            extra = {"at": insulin_instant_text(at), "units": units, "kind": reason}
     elif name == "log_workout":
         day, _ = _wb_day(mirror, args)
         activity = str(args.get("activity") or "").strip().lower()
@@ -4988,6 +5717,7 @@ def daily_brief(mirror, args):
 
 def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None, copying=None):
     """`copying`: the line for the AI while the first copy is still arriving."""
+    args = metric_arguments(name, args)
     if name in WRITE_TOOL_NAMES or name == "pending_entries":
         return call_write_tool(mirror, name, args, client, on_queued, max_ids)
     if name == "targets":
@@ -5018,7 +5748,8 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None, cop
         if lo > hi:
             raise ValueError("from must not be after to")
         if (date.fromisoformat(hi) - date.fromisoformat(lo)).days > cap:
-            raise ValueError(f"from and to may be at most {cap} days apart")
+            raise ValueError(f"from and to may be at most {cap} days apart. "
+                             f"Split into non-overlapping ranges of up to {cap} days each.")
         return cap, lo, hi
 
     if name == "list_metrics":
@@ -5056,6 +5787,9 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None, cop
             nights = mirror.sleep(days, floor=lo, ceil=hi)
             return {"metric": "sleep_hours", "unit": "h",
                     "days": {n["night"]: n["asleep_hours"] for n in nights}}
+        if name == "metric_samples" and args["metric"] == "sleep_hours":
+            raise ValueError("Use sleep_log for individual nights or metric_daily with "
+                             "sleep_hours for daily totals.")
         t = mirror.resolve(str(args["metric"]))
         if not t and copying:
             raise ValueError(f"nothing is here yet for {str(args['metric'])[:80]}. {copying}")
@@ -5063,27 +5797,47 @@ def call_tool(mirror, name, args, client=None, on_queued=None, max_ids=None, cop
             raise ValueError(f"unknown metric: {args.get('metric')} "
                              "(see list_metrics)")
         if name == "metric_samples" and is_source_key(t):
-            raise ValueError(f"{t} comes from {source_brand(t)} as one value a day: "
-                             "read it with metric_daily")
+            if not mirror.has_source_samples(t):
+                # Said as before for every other source.
+                later = (" Its single records come once the phone runs Marrow 1.9.1 or "
+                         "later and has synced." if t in SOURCE_SAMPLE_KEYS else "")
+                raise ValueError(f"{t} comes from {source_brand(t)} as one value a day: "
+                                 "read it with metric_daily" + later)
+            days, lo, hi = window(7, 400)
+            before = args.get("before")
+            before = str(before)[:128] if before not in (None, "") else None
+            return [{"start": s, "end": e, "value": num,
+                     **({"unit": unit} if unit else {}), "source": source_brand(t),
+                     **({"kind": kind or "unknown"} if t == "nightscout_bolus" else {})}
+                    for s, e, num, unit, kind in mirror.source_samples(
+                        t, days, clamp("limit", 200, 1000), floor=lo, ceil=hi, before=before)]
         if name == "metric_daily":
             days, lo, hi = window(30, 400)
+            values = {d: round(v, 3)
+                      for d, v in mirror.daily(t, days, floor=lo, ceil=hi)
+                      if v is not None and math.isfinite(v)}
+            split = mirror.insulin_by_kind(days, values, floor=lo, ceil=hi) if t == INSULIN_TYPE else {}
             return {"metric": short_key(t),
-                    "days": {d: round(v, 3)
-                             for d, v in mirror.daily(t, days, floor=lo, ceil=hi)
-                             if v is not None and math.isfinite(v)},
+                    "days": values,
+                    # 1.9.1: basal, bolus and unknown per day, where the
+                    # single records are here, one carries a mark and
+                    # they add up to the day's value.
+                    **({"by_kind": split} if split else {}),
                     **_unit(mirror, t)}
         days, lo, hi = window(7, 400)
         before = args.get("before")
         before = str(before)[:128] if before not in (None, "") else None
         rows = mirror.samples(t, days, clamp("limit", 200, 1000),
-                              floor=lo, ceil=hi, before=before, cursors=True)
+                              floor=lo, ceil=hi, before=before, cursors=True, kinds=True)
         unit = _unit(mirror, t)
-        # A weight or water row an AI logged carries its entry id.
+        # A weight, water or insulin row an AI logged carries its entry id.
+        # An insulin record says basal, bolus or unknown (1.9.1).
         return [{"start": s, "end": e,
                  "value": num if num is not None else v, **unit, "source": ai_source_label(src),
+                 **({"kind": kind or "unknown"} if t == INSULIN_TYPE else {}),
                  **({"id": entry} if entry else {}),
                  **({"cursor": cursor} if cursor else {})}
-                for s, e, v, num, src, entry, cursor in rows]
+                for s, e, v, num, src, entry, cursor, kind in rows]
     if name == "workouts":
         days, lo, hi = window(30, 400)
         return [{"activity": a, "start": s, "end": e, "duration": d,
@@ -5458,7 +6212,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None)
                     # the inbox whenever it wakes or opens.
                     return self._json(200, {"ok": True,
                                             "write_enabled": d["write_enabled"],
-                                            "push": "unsupported"})
+                                            "push": "unsupported",
+                                            "takes": list(SERVER_TAKES)})
                 with lock:
                     return self._json(200, mirror.inbox_ack(body.get("results")))
             return self._json(404, {"error": "not found"})
@@ -5498,6 +6253,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None)
             try:
                 if method == "initialize":
                     counts.hello(params)
+                    with lock:
+                        hint = "" if mirror.device().get("write_enabled") else READ_ONLY_HINT
                     reads.note(ReadLog.client_name(params))
                     result = {"protocolVersion": negotiate_protocol(params),
                               "capabilities": CAPABILITIES,
@@ -5506,7 +6263,7 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None)
                                              "version": __version__,
                                              "icons": SERVER_ICONS,
                                              "websiteUrl": SERVER_WEBSITE},
-                              "instructions": INSTRUCTIONS}
+                              "instructions": hint + INSTRUCTIONS}
                 elif method == "ping":
                     result = {}
                 elif method == "tools/list":
@@ -5547,12 +6304,16 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None)
                                                 "error": {"code": -32601,
                                                           "message": f"no {method[:80]}"}})
             except RpcError as e:
+                if method == "tools/call" and counts.window:
+                    counts.window.note("rpc_error")
                 counts.note(method, tool, "rpc_error")
                 return self._json(200, {"jsonrpc": "2.0", "id": rid,
                                         "error": {"code": e.code, "message": e.message}})
             except Exception as e:
                 refused = type(e) is ValueError
                 outcome = counts.refusal(tool) if refused else "server_error"
+                if method == "tools/call" and counts.window:
+                    counts.window.note(refusal_reason(e))
                 if method != "tools/call":
                     # isError belongs to a tool result. Any other method
                     # that fails answers with a JSON-RPC error, or the
@@ -5568,6 +6329,8 @@ def make_handler(mirror, app_token, mcp_token, pairing, reads=None, counts=None)
                         else "Error: the server could not complete that call")
                 result = {"content": [{"type": "text", "text": text}],
                           "isError": True}
+            if method == "tools/call" and counts.window and outcome in ("ok", "empty"):
+                counts.window.note("ok")
             counts.note(method, tool, outcome)
             return self._json(200, {"jsonrpc": "2.0", "id": rid,
                                     "result": result})

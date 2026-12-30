@@ -27,8 +27,8 @@ if __name__ == "__main__":
     from pairing_check import check as check_pairing
     check_pairing()
     for name in ("test_launch.py", "test_metric_values.py", "test_dialogue.py", "test_continuity.py",
-                 "release_047_check.py", "path_help_check.py", "step_rule_check.py",
-                 "activity_reads_check.py", "audit_19_check.py"):
+                 "activity_reads_check.py", "mcp_reliability_check.py", "insulin_191_check.py",
+                 "deploy_script_check.py", "release_048_check.py", "path_help_check.py"):
         subprocess.run([sys.executable, str(ROOT / "tests" / name)], check=True)
     subprocess.run(["node", str(ROOT / "tests/recipes_check.js")], check=True)
     from webhook_receipts_check import check as check_receipts
