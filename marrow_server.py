@@ -4782,17 +4782,20 @@ def data_quality(mirror, args):
         if t == "HKCategoryTypeIdentifierSleepAnalysis":
             continue
         key = short_key(t)
+        # The window ends today: a future-dated row (a phone clock that
+        # ran ahead) is not coverage of the last `days` days, and counting
+        # it read as coverage over 100%.
         cov = mirror.conn.execute(
-            "SELECT COUNT(DISTINCT day) FROM records WHERE type=? AND day>=?",
-            (t, floor)).fetchone()[0]
+            "SELECT COUNT(DISTINCT day) FROM records WHERE type=? AND day>=? AND day<=?",
+            (t, floor, today)).fetchone()[0]
         cov60 = mirror.conn.execute(
-            "SELECT COUNT(DISTINCT day) FROM records WHERE type=? AND day>=?",
-            (t, floor60)).fetchone()[0]
+            "SELECT COUNT(DISTINCT day) FROM records WHERE type=? AND day>=? AND day<=?",
+            (t, floor60, today)).fetchone()[0]
         span60 = (date.fromisoformat(today) - date.fromisoformat(max(lo, floor60))).days + 1
         cadence = "daily" if span60 >= 7 and cov60 >= 0.7 * span60 else "occasional"
         sources = [s for (s,) in mirror.conn.execute(
-            "SELECT source_name FROM records WHERE type=? AND day>=? "
-            "GROUP BY source_name ORDER BY COUNT(*) DESC LIMIT 3", (t, floor60))]
+            "SELECT source_name FROM records WHERE type=? AND day>=? AND day<=? "
+            "GROUP BY source_name ORDER BY COUNT(*) DESC LIMIT 3", (t, floor60, today))]
         if not sources and source_brand(t):
             sources = [source_brand(t)]
         metrics.append({"key": key, "unit": unit or "", "first_day": lo, "latest_day": hi,
@@ -4807,8 +4810,8 @@ def data_quality(mirror, args):
                     if counts_larger(t) else "the richest source wins each day")
             issues.append(f"{key} comes from {len(sources)} sources, {rule}")
     d_days, d_last, d_n = mirror.conn.execute(
-        "SELECT COUNT(DISTINCT day), MAX(day), COUNT(*) FROM diary WHERE day>=? AND " + REAL_DAY,
-        (floor,)).fetchone()
+        "SELECT COUNT(DISTINCT day), MAX(day), COUNT(*) FROM diary WHERE day>=? AND day<=? AND " + REAL_DAY,
+        (floor, today)).fetchone()
     d_last_any = mirror.conn.execute("SELECT MAX(day) FROM diary WHERE " + REAL_DAY).fetchone()[0]
     diary = {"days_logged": d_days, "entries": d_n, "latest_day": d_last or d_last_any,
              "coverage_pct": round(d_days * 100 / days)}
@@ -4826,10 +4829,10 @@ def data_quality(mirror, args):
     if not last_night:
         issues.append("Sleep is not synced to this mirror")
     s_n, s_last = mirror.conn.execute(
-        "SELECT COUNT(DISTINCT session_id), MAX(day) FROM strength_sets WHERE day>=?",
-        (floor,)).fetchone()
+        "SELECT COUNT(DISTINCT session_id), MAX(day) FROM strength_sets WHERE day>=? AND day<=?",
+        (floor, today)).fetchone()
     s_last_any = mirror.conn.execute("SELECT MAX(day) FROM strength_sets").fetchone()[0]
-    w_n = len(mirror.workouts(0, floor=floor))
+    w_n = len(mirror.workouts(0, floor=floor, ceil=today))
     training = {"lifting_sessions": s_n, "latest_lifting_day": s_last or s_last_any,
                 "workouts": w_n}
     dev = mirror.device()
